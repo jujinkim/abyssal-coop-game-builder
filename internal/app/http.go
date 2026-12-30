@@ -241,7 +241,7 @@ func (t *Local) post(r *http.Request) (any, error) {
 		if core.HasSecret([]byte(p.Name+p.Rules), a.Deny(c)) {
 			return nil, core.ErrInvalid
 		}
-		if err := a.Store.SaveProject(p, time.Now()); err != nil {
+		if err := a.Store.Configure(p, time.Now()); err != nil {
 			return nil, err
 		}
 		a.syncSoon()

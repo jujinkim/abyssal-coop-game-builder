@@ -309,6 +309,8 @@ func (a *App) SaveRoom(v RoomChange) (core.Room, error) {
 		if err != nil {
 			return r, core.ErrUnknown
 		}
+		// The form cannot edit the default game, and may predate its last change.
+		r.Default = old.Default
 		if !v.ClearOwners {
 			r.Owners = old.Owners
 		}

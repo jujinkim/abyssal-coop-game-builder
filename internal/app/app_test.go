@@ -121,6 +121,25 @@ func TestPairOnlyChosenRoomAndRole(t *testing.T) {
 		t.Fatal("pair not single use")
 	}
 }
+func TestRoomFormKeepsLaterDefaultGame(t *testing.T) {
+	a := setup(t)
+	form, err := a.SaveRoom(RoomChange{Room: core.Room{Name: "Algae", Language: "en", Links: []core.Link{{Platform: core.Discord, Channel: "31415926535", Guild: "123"}}}})
+	must(t, err)
+	first, second := core.NewProject(form.ID, "Farm"), core.NewProject(form.ID, "Sky")
+	must(t, a.Store.SaveProject(first, time.Now()))
+	form.Default = first.ID
+	must(t, a.Store.SaveProject(second, time.Now()))
+	must(t, a.Store.Apply(core.Owner, core.Action{Room: form.ID, Project: second.ID, Kind: "default"}, time.Now()))
+	form.Name = "Kelp"
+	_, err = a.SaveRoom(RoomChange{Room: form})
+	must(t, err)
+	r, err := a.Store.Room(form.ID)
+	must(t, err)
+	if r.Name != "Kelp" || r.Default != second.ID {
+		t.Fatal("saving an older form reverted the default game", r.Name, r.Default)
+	}
+}
+
 func TestGeneratedServiceEscaping(t *testing.T) {
 	unit := unitFile("/opt/ACOGB %test", "/home/user dir", "/a:/b")
 	if !strings.Contains(unit, `"/opt/ACOGB %%test" --data "/home/user dir" serve`) {

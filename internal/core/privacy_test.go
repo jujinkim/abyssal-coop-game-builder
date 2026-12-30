@@ -1,6 +1,9 @@
 package core
 
 import (
+	"bytes"
+	"image"
+	"image/jpeg"
 	"strings"
 	"testing"
 )
@@ -75,6 +78,16 @@ func TestPollTextIsCleanedInsteadOfFailingTheJob(t *testing.T) {
 	} {
 		if _, err := ask(q); err != ErrAgent {
 			t.Errorf("unusable question accepted: %q", q.Prompt)
+		}
+	}
+}
+
+func TestPhonePhotosAreReadWithinTheLimit(t *testing.T) {
+	for size, ok := range map[image.Point]bool{{X: 4032, Y: 3024}: true, {X: 4096, Y: 4096}: true, {X: 4096, Y: 4097}: false, {X: 8193, Y: 10}: false} {
+		var photo bytes.Buffer
+		check(t, jpeg.Encode(&photo, image.NewGray(image.Rectangle{Max: size}), nil))
+		if _, err := Visual(photo.Bytes()); (err == nil) != ok {
+			t.Error("wrong size limit", size, err)
 		}
 	}
 }

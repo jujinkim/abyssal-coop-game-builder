@@ -172,6 +172,9 @@ func (x *run) verify(ctx context.Context) error {
 	test, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	err := x.Sandbox.Execute(test, Process{Program: "node", Args: []string{"/opt/acogb/verify.mjs"}, Dir: x.dir}, io.Discard)
+	if test.Err() != nil && ctx.Err() == nil {
+		return ErrBuild // A hanging test is a defect the agent can repair.
+	}
 	if err != nil {
 		return err
 	}
@@ -262,7 +265,7 @@ func (x *run) work(ctx context.Context) (Result, error) {
 			if !errors.Is(err, ErrBuild) || x.j.Target != "" {
 				return Result{}, err
 			}
-			feedback = "Build, test.mjs, browser script syntax or artifact checks failed. Run the local commands, inspect the failure and repair the candidate."
+			feedback = "Build, test.mjs, browser script syntax or artifact checks failed or ran for over 2 minutes. Run the local commands, inspect the failure and repair the candidate."
 			continue
 		}
 		for {

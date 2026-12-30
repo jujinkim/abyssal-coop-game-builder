@@ -98,7 +98,7 @@ func Visual(data []byte) (string, error) {
 		return "", ErrInvalid
 	}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil || cfg.Width < 1 || cfg.Height < 1 || cfg.Width > 8192 || cfg.Height > 8192 || cfg.Width*cfg.Height > 12000000 {
+	if err != nil || cfg.Width < 1 || cfg.Height < 1 || cfg.Width > 8192 || cfg.Height > 8192 || cfg.Width*cfg.Height > 16<<20 {
 		return "", ErrInvalid
 	}
 	img, _, err := image.Decode(bytes.NewReader(data))
@@ -154,14 +154,20 @@ const (
 var spoken = regexp.MustCompile(`(?i)(?:` + credential + `(?:는|은|이|가)?\s+(?:is\s+)?)+["']?[!-~]{6,}`)
 var private = regexp.MustCompile(`(?i)(?:https?://|www\.|discord\.gg/|t\.me/)\S+|<[@#:!&][^>\n]+>|[\pL\pN._%+-]*@[\pL\pN._+-]+|` + credential + `["']?\s*[:=]\s*["']?[^\s"',;]{4,}|` + keyStart + `(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[a-z0-9_-]{6,}|\b[\w-]{20,}\.[\w-]{5,}\.[\w-]{15,}|\b[\w-]{32,}\b|\d{6,}:[a-zA-Z0-9_-]{15,}|(?:\+?\d[ ().-]*){7,}\d|\b(?:\d{1,3}\.){3}\d{1,3}\b|(?:my name is |제 이름은 |내 이름은 )[^\s,]+`)
 
-func Clean(s string, n int, names ...string) string {
+// plain unifies character forms, such as full-width digits, and drops invisible
+// characters so that filters see one spelling.
+func plain(s string) string {
 	s = norm.NFKC.String(strings.ToValidUTF8(s, ""))
-	s = strings.Map(func(r rune) rune {
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
 		if r != '\n' && r != '\t' && (unicode.IsControl(r) || unicode.In(r, unicode.Cf)) {
 			return -1
 		}
 		return r
-	}, s)
+	}, s))
+}
+
+func Clean(s string, n int, names ...string) string {
+	s = plain(s)
 	s = private.ReplaceAllString(s, "…")
 	s = spoken.ReplaceAllStringFunc(s, func(match string) string {
 		words := strings.Fields(match)

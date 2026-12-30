@@ -9,12 +9,23 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
-type passingRunner struct{ testRunner }
+type passingRunner struct {
+	testRunner
+	hang bool // the next game test never ends
+}
 
-func (*passingRunner) Execute(context.Context, Process, io.Writer) error { return nil }
+func (r *passingRunner) Execute(ctx context.Context, _ Process, _ io.Writer) error {
+	if !r.hang {
+		return nil
+	}
+	r.hang = false
+	<-ctx.Done()
+	return ctx.Err()
+}
 
 type scriptedAgent struct {
 	AgentProvider
@@ -225,4 +236,57 @@ func TestChangesBeforeReleaseStopIt(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHangingGameTestIsRepaired(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := setup(t)
+		f.add(0, "moon")
+		f.advance()
+		j := f.claim()
+		s := newStudio(f, scriptedHost{})
+		s.Sandbox = &passingRunner{hang: true}
+		check(t, s.Run(t.Context(), j))
+		if want := []string{"plan", "develop", "repair", "review"}; !slices.Equal(s.phases, want) {
+			t.Fatal("no repair after a hanging test", s.phases)
+		}
+		check(t, f.Close())
+	})
+}
+
+func TestRulesAcceptOrdinaryTypography(t *testing.T) {
+	f := setup(t)
+	for _, a := range []Action{
+		{Kind: "rules", Project: f.project.ID, Value: " 한 손 조작… １～３명 "},
+		{Kind: "room-rules", Value: " 한 손 조작… １～３명 "},
+	} {
+		a.Room = f.room.ID
+		check(t, f.Apply(Owner, a, f.now))
+	}
+	p, err := f.Project(f.project.ID)
+	check(t, err)
+	r, err := f.Room(f.room.ID)
+	check(t, err)
+	if want := "한 손 조작... 1~3명"; p.Rules != want || r.Rules != want {
+		t.Fatal("wrong stored rules", p.Rules, r.Rules)
+	}
+	for _, bad := range []string{"see https://example.invalid", "password:SUPERSECRET"} {
+		if err := f.Apply(Owner, Action{Room: f.room.ID, Project: f.project.ID, Kind: "rules", Value: bad}, f.now); err != ErrInvalid {
+			t.Fatal("private text accepted in rules", bad, err)
+		}
+	}
+}
+
+func TestSettingsFormKeepsLaterPause(t *testing.T) {
+	f := setup(t)
+	form := f.project
+	check(t, f.Apply(Owner, Action{Room: f.room.ID, Project: f.project.ID, Kind: "pause"}, f.now))
+	form.Limit = 11
+	check(t, f.Configure(form, f.now))
+	p, err := f.Project(f.project.ID)
+	check(t, err)
+	if !p.Paused || p.Limit != 11 {
+		t.Fatal("saving an older form resumed the game", p.Paused, p.Limit)
+	}
+	check(t, f.Configure(NewProject(f.room.ID, "Sky"), f.now))
 }

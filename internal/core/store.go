@@ -257,6 +257,7 @@ func (s *Store) SaveRoom(r Room) error {
 }
 
 func (s *Store) saveRoom(tx *sql.Tx, r Room) error {
+	r.Rules = plain(r.Rules)
 	if !r.Valid() || HasSecret(encode(r.Public()), s.secrets()) {
 		return ErrInvalid
 	}
@@ -341,6 +342,24 @@ func (s *Store) SaveProject(p Project, now time.Time) error {
 	return err
 }
 
+// Configure saves an edited settings form. Pausing has its own command, so a form
+// opened earlier must not undo a pause made since.
+func (s *Store) Configure(p Project, now time.Time) error {
+	err := s.tx(func(tx *sql.Tx) error {
+		live, err := s.getProject(tx, p.ID)
+		if err == nil {
+			p.Paused = live.Paused
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		return s.putProject(tx, p, now)
+	})
+	if err == nil {
+		s.Signal()
+	}
+	return err
+}
+
 // A range selection is required to consume or discard pending chat. Only
 // startFromChat may add a project to a room that is still collecting.
 func (s *Store) putProject(tx *sql.Tx, p Project, now time.Time) error {
@@ -355,6 +374,7 @@ func (s *Store) putProject(tx *sql.Tx, p Project, now time.Time) error {
 }
 
 func (s *Store) saveProject(tx *sql.Tx, p Project, now time.Time) error {
+	p.Rules = plain(p.Rules)
 	if !p.Valid() || HasSecret(encode(p), s.secrets()) {
 		return ErrInvalid
 	}
@@ -395,8 +415,7 @@ func (s *Store) Initialize(r Room, p *Project, config any, now time.Time) error 
 }
 
 func (s *Store) initialize(r Room, p *Project, config any, now time.Time, bridgeToken string) error {
-	if !r.Valid() || r.Default != "" || len(r.Links) != 1 || HasSecret(encode(r.Public()), s.secrets()) ||
-		p != nil && (!p.Valid() || p.Room != r.ID || HasSecret(encode(p), s.secrets())) {
+	if r.Default != "" || len(r.Links) != 1 || p != nil && p.Room != r.ID {
 		return ErrInvalid
 	}
 	return s.tx(func(tx *sql.Tx) error {
