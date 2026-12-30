@@ -10,9 +10,6 @@ import (
 // A collecting room has no game, schedule or AI job. Reserve only a random
 // encryption scope so starting later never requires decrypting the backlog.
 func (s *Store) BeginWaiting(room string, config any, now time.Time) error {
-	lock := s.publication(room)
-	lock.Lock()
-	defer lock.Unlock()
 	return s.tx(func(tx *sql.Tx) error {
 		return s.beginWaiting(tx, room, config, now)
 	})
@@ -158,50 +155,38 @@ func (w StartWindow) cutoff(now time.Time, started int64) (int64, error) {
 	return now.Add(-time.Duration(w.Amount*span) * time.Second).UnixNano(), nil
 }
 
-func (s *Store) startFromChat(p Project, w StartWindow, now time.Time) error {
-	if !p.Valid() || HasSecret(encode(p), s.secrets()) {
-		return ErrInvalid
-	}
-	lock := s.publication(p.Room)
-	lock.Lock()
-	defer lock.Unlock()
-	err := s.tx(func(tx *sql.Tx) error {
-		var started int64
-		if err := tx.QueryRow("SELECT project,started FROM waiting_rooms WHERE room=?", p.Room).Scan(&p.ID, &started); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrChanged
-			}
-			return err
+func (s *Store) startFromChat(tx *sql.Tx, p Project, w StartWindow, now time.Time) error {
+	var started int64
+	if err := tx.QueryRow("SELECT project,started FROM waiting_rooms WHERE room=?", p.Room).Scan(&p.ID, &started); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrChanged
 		}
-		after, err := w.cutoff(now, started)
+		return err
+	}
+	after, err := w.cutoff(now, started)
+	if err != nil {
+		return err
+	}
+	if err = s.saveProject(tx, p, now); err != nil {
+		return err
+	}
+	if w.Unit != "new" {
+		res, err := tx.Exec(`INSERT INTO messages(seq,project,cycle,scope,bucket,sent,payload,image,explicit)
+   SELECT seq,project,cycle,scope,bucket,sent,payload,0,0 FROM waiting_messages WHERE project=? AND sent>=?`, p.ID, after)
 		if err != nil {
 			return err
 		}
-		if err = s.saveProject(tx, p, now); err != nil {
-			return err
-		}
-		if w.Unit != "new" {
-			res, err := tx.Exec(`INSERT INTO messages(seq,project,cycle,scope,bucket,sent,payload,image,explicit)
-    SELECT seq,project,cycle,scope,bucket,sent,payload,0,0 FROM waiting_messages WHERE project=? AND sent>=?`, p.ID, after)
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
 			if err != nil {
 				return err
 			}
-			if n, err := res.RowsAffected(); err != nil || n == 0 {
-				if err != nil {
-					return err
-				}
-				return ErrEmpty
-			}
-			if _, err = tx.Exec("INSERT INTO jobs(project,cutoff) VALUES(?,?)", p.ID, now.Unix()); err != nil {
-				return err
-			}
+			return ErrEmpty
 		}
-		// ON DELETE CASCADE clears both the transferred rows and excluded messages.
-		_, err = tx.Exec("DELETE FROM waiting_rooms WHERE room=?", p.Room)
-		return err
-	})
-	if err == nil {
-		s.Signal()
+		if _, err = tx.Exec("INSERT INTO jobs(project,cutoff) VALUES(?,?)", p.ID, now.Unix()); err != nil {
+			return err
+		}
 	}
+	// ON DELETE CASCADE clears both the transferred rows and excluded messages.
+	_, err = tx.Exec("DELETE FROM waiting_rooms WHERE room=?", p.Room)
 	return err
 }

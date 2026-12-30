@@ -17,31 +17,21 @@ import (
 )
 
 // A single writer serializes short transactions. No network or agent call
-// runs inside a transaction. The publication lock orders rule edits and
-// withdrawals against the last check and promotion, without blocking intake.
+// runs inside a transaction. Rule edits, pauses and withdrawals commit at once.
+// Seal orders them against a release, so a slow rollout never blocks a chat.
 type Store struct {
 	db         *sql.DB
 	Vault      *Vault
-	rooms      sync.Map // room ID -> *roomGuards
+	bridges    sync.Map // room ID -> *sync.RWMutex
 	protected  atomic.Pointer[[]string]
 	receiveSeq atomic.Int64
 	Wake       chan struct{}
 }
 
-// Serialize only the room being promoted. A slow remote rollout must not
-// prevent consent withdrawal, pause or rule edits in any other room.
-type roomGuards struct {
-	bridge  sync.RWMutex // invalidate channel credentials between requests
-	publish sync.RWMutex
-}
-
-func (s *Store) guards(room string) *roomGuards {
-	lock, _ := s.rooms.LoadOrStore(room, new(roomGuards))
-	return lock.(*roomGuards)
-}
-
-func (s *Store) publication(room string) *sync.RWMutex {
-	return &s.guards(room).publish
+// Channel credentials are invalidated between requests, one room at a time.
+func (s *Store) bridgeGuard(room string) *sync.RWMutex {
+	lock, _ := s.bridges.LoadOrStore(room, new(sync.RWMutex))
+	return lock.(*sync.RWMutex)
 }
 
 // Protect also covers mutations coming in via chat and the remote mailbox.
@@ -260,18 +250,16 @@ func (s *Store) Lookup(link Link) (Room, Link, error) {
 	return Room{}, Link{}, ErrDenied
 }
 func (s *Store) SaveRoom(r Room) error {
-	if !r.Valid() || HasSecret(encode(r.Public()), s.secrets()) {
-		return ErrInvalid
-	}
-	guards := s.guards(r.ID)
-	guards.bridge.Lock()
-	defer guards.bridge.Unlock()
-	guards.publish.Lock()
-	defer guards.publish.Unlock()
+	guard := s.bridgeGuard(r.ID)
+	guard.Lock()
+	defer guard.Unlock()
 	return s.tx(func(tx *sql.Tx) error { return s.saveRoom(tx, r) })
 }
 
 func (s *Store) saveRoom(tx *sql.Tx, r Room) error {
+	if !r.Valid() || HasSecret(encode(r.Public()), s.secrets()) {
+		return ErrInvalid
+	}
 	old, err := s.getRoom(tx, r.ID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
@@ -346,30 +334,30 @@ func (s *Store) Projects(room string) ([]Project, error) {
 	return out, rows.Err()
 }
 func (s *Store) SaveProject(p Project, now time.Time) error {
-	if !p.Valid() || HasSecret(encode(p), s.secrets()) {
-		return ErrInvalid
-	}
-	lock := s.publication(p.Room)
-	lock.Lock()
-	defer lock.Unlock()
-	err := s.tx(func(tx *sql.Tx) error {
-		// A range selection is required to consume or discard pending chat.
-		var waiting bool
-		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM waiting_rooms WHERE room=?)", p.Room).Scan(&waiting); err != nil {
-			return err
-		}
-		if waiting {
-			return ErrChanged
-		}
-		return s.saveProject(tx, p, now)
-	})
+	err := s.tx(func(tx *sql.Tx) error { return s.putProject(tx, p, now) })
 	if err == nil {
 		s.Signal()
 	}
 	return err
 }
 
+// A range selection is required to consume or discard pending chat. Only
+// startFromChat may add a project to a room that is still collecting.
+func (s *Store) putProject(tx *sql.Tx, p Project, now time.Time) error {
+	var waiting bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM waiting_rooms WHERE room=?)", p.Room).Scan(&waiting); err != nil {
+		return err
+	}
+	if waiting {
+		return ErrChanged
+	}
+	return s.saveProject(tx, p, now)
+}
+
 func (s *Store) saveProject(tx *sql.Tx, p Project, now time.Time) error {
+	if !p.Valid() || HasSecret(encode(p), s.secrets()) {
+		return ErrInvalid
+	}
 	r, err := s.getRoom(tx, p.Room)
 	if err != nil {
 		return err

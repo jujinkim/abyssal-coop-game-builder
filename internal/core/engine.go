@@ -30,6 +30,9 @@ type run struct {
 	dir  string
 	cfg  AgentSettings
 	used int
+	// settled means Finish stored or requeued the job. Another worker may own
+	// it from then on, so this run must not touch its state again.
+	settled bool
 }
 
 func (e *Engine) agentSettings(p Project) AgentSettings {
@@ -266,7 +269,6 @@ func (x *run) work(ctx context.Context) (Result, error) {
 			if err = x.load(); err != nil {
 				return Result{}, err
 			}
-			fixed := instructions(x.r, x.p)
 			review, reviewErr := x.ask(ctx, "review", map[string]any{"plan": plan, "report": done})
 			if reviewErr != nil {
 				return Result{}, reviewErr
@@ -292,22 +294,16 @@ func (x *run) work(ctx context.Context) (Result, error) {
 				return Result{}, ErrDeploy
 			}
 			done.Tokens = x.used
-			// Review may take minutes. The lock only covers promotion. A rule edit
-			// before this point requires a fresh review, even after successful tests.
-			lock := x.Store.publication(x.r.ID)
-			lock.RLock()
-			prior := x.p
-			if err = x.load(); err != nil {
-				lock.RUnlock()
-				return Result{}, err
+			// Review may take minutes. A rule edit before this point requires a
+			// fresh review, even after successful tests.
+			sealed, sealErr := x.Store.Seal(x.j, x.r, x.p)
+			if sealErr != nil {
+				return Result{}, sealErr
 			}
-			if prior != x.p || fixed != instructions(x.r, x.p) {
-				lock.RUnlock()
+			if !sealed {
 				continue
 			}
-			err = x.promote(ctx, d, release, done)
-			lock.RUnlock()
-			return done, err
+			return done, x.promote(ctx, d, release, done)
 		}
 	}
 	if err == nil {
@@ -316,12 +312,11 @@ func (x *run) work(ctx context.Context) (Result, error) {
 	return Result{}, err
 }
 func (x *run) finish(result Result, commit, url string, cause error) error {
-	return x.Store.Finish(x.j, result, commit, url, cause, time.Now())
+	err := x.Store.Finish(x.j, result, commit, url, cause, time.Now())
+	x.settled = err == nil || errors.Is(err, ErrChanged)
+	return err
 }
 func (x *run) promote(ctx context.Context, d DeploymentProvider, rel Release, res Result) error {
-	if err := x.Store.Stage(x.j.ID, "save"); err != nil {
-		return err
-	}
 	commit, err := x.Source.Save(ctx, x.p.ID, x.dir, rel.Previous, res.Summary)
 	if err != nil {
 		return ErrSource
@@ -371,7 +366,7 @@ func (e *Engine) Run(ctx context.Context, j Job) error {
 	defer end()
 	x := run{Engine: e, j: j}
 	res, err := x.work(job)
-	if err != nil {
+	if err != nil && !x.settled {
 		if ctx.Err() != nil {
 			err = ctx.Err()
 		} else if errors.Is(err, ErrSandbox) && e.Sandbox.Check(ctx) != nil {
@@ -402,9 +397,10 @@ func (e *Engine) Run(ctx context.Context, j Job) error {
 			}
 		}
 	}
-	if e.Broadcast != nil {
+	// A chat may have been unlinked since the job read its room.
+	if room, gone := e.Store.Room(x.r.ID); gone == nil && e.Broadcast != nil {
 		for _, notice := range notices(msg, x.p.Name, res) {
-			_ = e.Broadcast(ctx, x.r, notice)
+			_ = e.Broadcast(ctx, room, notice)
 		}
 	}
 	return err

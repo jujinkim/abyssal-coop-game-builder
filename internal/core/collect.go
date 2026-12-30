@@ -24,9 +24,6 @@ func (s *Store) Consent(r Room, l Link, author string, join bool, now time.Time)
 		return ErrDenied
 	}
 	actor := s.Vault.Account(l.Platform, author)
-	lock := s.publication(r.ID)
-	lock.Lock()
-	defer lock.Unlock()
 	return s.tx(func(tx *sql.Tx) error {
 		if !join {
 			return s.forget(tx, r.ID, l, actor)
@@ -48,10 +45,17 @@ func (s *Store) Joined(r Room, l Link, author string) bool {
 	var x int
 	return s.db.QueryRow("SELECT 1 FROM consent WHERE link=? AND actor=?", s.linkID(r.ID, l), s.Vault.Account(l.Platform, author)).Scan(&x) == nil
 }
+
+// invalidate discards running work whose material or permission was taken away.
+// A sealed release already passed its last check and completes unchanged.
+func invalidate(tx *sql.Tx, where string, args ...any) error {
+	_, err := tx.Exec("UPDATE jobs SET invalid=1 WHERE state='running' AND stage NOT IN ('save','deploy') AND "+where, args...)
+	return err
+}
 func (s *Store) forget(tx *sql.Tx, room string, l Link, actor string) error {
 	link := s.linkID(room, l)
 	if actor == "" {
-		if _, err := tx.Exec("UPDATE jobs SET invalid=1 WHERE id IN (SELECT job FROM messages WHERE scope=?)", link); err != nil {
+		if err := invalidate(tx, "id IN (SELECT job FROM messages WHERE scope=?)", link); err != nil {
 			return err
 		}
 		if _, err := tx.Exec("DELETE FROM messages WHERE scope=?", link); err != nil {
@@ -84,7 +88,7 @@ func (s *Store) forget(tx *sql.Tx, room string, l Link, actor string) error {
 			return err
 		}
 		bucket := s.Bucket(seed, pid, cycle)
-		if _, err = tx.Exec("UPDATE jobs SET invalid=1 WHERE id IN (SELECT job FROM messages WHERE bucket=?)", bucket); err != nil {
+		if err = invalidate(tx, "id IN (SELECT job FROM messages WHERE bucket=?)", bucket); err != nil {
 			return err
 		}
 		if _, err = tx.Exec("DELETE FROM messages WHERE bucket=?", bucket); err != nil {
@@ -98,7 +102,7 @@ func (s *Store) forget(tx *sql.Tx, room string, l Link, actor string) error {
 	return err
 }
 func (s *Store) restrict(tx *sql.Tx, p Project) error {
-	if _, err := tx.Exec("UPDATE jobs SET invalid=1 WHERE project=? AND state='running'", p.ID); err != nil {
+	if err := invalidate(tx, "project=?", p.ID); err != nil {
 		return err
 	}
 	if !p.Daily {

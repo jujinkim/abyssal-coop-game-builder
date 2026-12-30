@@ -2,7 +2,6 @@ package core
 
 import (
 	"database/sql"
-	"errors"
 	"strings"
 	"time"
 )
@@ -19,76 +18,78 @@ type Action struct {
 	Window   *StartWindow `json:"window,omitempty"`
 }
 
+// Apply reads the current settings, changes them and records the action ID in
+// one transaction. Concurrent commands therefore build on each other, and a
+// redelivered command is never applied twice.
 func (s *Store) Apply(role Role, a Action, now time.Time) error {
 	if role < Owner {
 		return ErrDenied
 	}
-	if a.ID != "" {
-		if !ValidID.MatchString(a.ID) {
-			return ErrInvalid
-		}
-		var done int
-		err := s.db.QueryRow("SELECT 1 FROM actions WHERE id=?", a.ID).Scan(&done)
-		if err == nil {
-			return nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
+	if a.ID != "" && !ValidID.MatchString(a.ID) {
+		return ErrInvalid
 	}
-	r, err := s.Room(a.Room)
+	err := s.tx(func(tx *sql.Tx) error {
+		if a.ID != "" {
+			res, err := tx.Exec("INSERT OR IGNORE INTO actions VALUES(?,?)", a.ID, now.Unix())
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil || n == 0 {
+				return err
+			}
+		}
+		return s.apply(tx, a, now)
+	})
+	if err == nil {
+		s.Signal()
+	}
+	return err
+}
+
+func (s *Store) apply(tx *sql.Tx, a Action, now time.Time) error {
+	r, err := s.getRoom(tx, a.Room)
 	if err != nil {
 		return ErrUnknown
 	}
 	switch a.Kind {
-	case "start-game":
+	case "start-game", "create":
+		p := NewProject(a.Room, strings.TrimSpace(a.Value))
+		if a.Settings != nil {
+			p.Rules = strings.TrimSpace(a.Settings.Rules)
+		}
+		if a.Kind == "create" {
+			return s.putProject(tx, p, now)
+		}
 		if a.Window == nil || a.Project != "" {
 			return ErrInvalid
 		}
-		p := NewProject(a.Room, strings.TrimSpace(a.Value))
-		if a.Settings != nil {
-			p.Rules = strings.TrimSpace(a.Settings.Rules)
-		}
-		err = s.startFromChat(p, *a.Window, now)
+		return s.startFromChat(tx, p, *a.Window, now)
 	case "room-rules":
 		r.Rules = strings.TrimSpace(a.Value)
-		err = s.SaveRoom(r)
-	case "create":
-		p := NewProject(a.Room, strings.TrimSpace(a.Value))
-		if a.Settings != nil {
-			p.Rules = strings.TrimSpace(a.Settings.Rules)
-		}
-		err = s.SaveProject(p, now)
-	default:
-		p, e := s.Project(a.Project)
-		if e != nil || p.Room != r.ID {
-			return ErrUnknown
-		}
-		switch a.Kind {
-		case "default":
-			r.Default = p.ID
-			err = s.SaveRoom(r)
-		case "pause", "resume":
-			p.Paused = a.Kind == "pause"
-			err = s.SaveProject(p, now)
-		case "restore":
-			err = s.Restore(p.ID, a.Value, now)
-		case "rules":
-			p.Rules = strings.TrimSpace(a.Value)
-			err = s.SaveProject(p, now)
-		case "settings":
-			v := a.Settings
-			if v == nil {
-				return ErrInvalid
-			}
-			p.Daily, p.Images, p.Schedule, p.Length, p.Limit, p.Rules = v.Daily, v.Images, v.Schedule, v.Length, v.Limit, strings.TrimSpace(v.Rules)
-			err = s.SaveProject(p, now)
-		default:
+		return s.saveRoom(tx, r)
+	}
+	p, err := s.getProject(tx, a.Project)
+	if err != nil || p.Room != r.ID {
+		return ErrUnknown
+	}
+	switch a.Kind {
+	case "default":
+		r.Default = p.ID
+		return s.saveRoom(tx, r)
+	case "restore":
+		return restore(tx, p.ID, a.Value, now)
+	case "pause", "resume":
+		p.Paused = a.Kind == "pause"
+	case "rules":
+		p.Rules = strings.TrimSpace(a.Value)
+	case "settings":
+		v := a.Settings
+		if v == nil {
 			return ErrInvalid
 		}
+		p.Daily, p.Images, p.Schedule, p.Length, p.Limit, p.Rules = v.Daily, v.Images, v.Schedule, v.Length, v.Limit, strings.TrimSpace(v.Rules)
+	default:
+		return ErrInvalid
 	}
-	if err == nil && a.ID != "" {
-		_, err = s.db.Exec("INSERT OR IGNORE INTO actions VALUES(?,?)", a.ID, now.Unix())
-	}
-	return err
+	return s.putProject(tx, p, now)
 }

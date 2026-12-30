@@ -122,17 +122,23 @@ func (s *Store) Advance(now time.Time) ([]Cycle, error) {
 	return due, err
 }
 func (s *Store) Restore(pid, commit string, now time.Time) error {
+	err := s.tx(func(tx *sql.Tx) error { return restore(tx, pid, commit, now) })
+	if err == nil {
+		s.Signal()
+	}
+	return err
+}
+func restore(tx *sql.Tx, pid, commit string, now time.Time) error {
 	if commit == "" {
 		return ErrInvalid
 	}
-	res, err := s.db.Exec(`INSERT INTO jobs(project,cutoff,target) SELECT ?,?,? WHERE EXISTS (SELECT 1 FROM jobs WHERE project=? AND commit_id=? AND state='success')`, pid, now.Unix(), commit, pid, commit)
+	res, err := tx.Exec(`INSERT INTO jobs(project,cutoff,target) SELECT ?,?,? WHERE EXISTS (SELECT 1 FROM jobs WHERE project=? AND commit_id=? AND state='success')`, pid, now.Unix(), commit, pid, commit)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
 		return ErrUnknown
 	}
-	s.Signal()
 	return nil
 }
 
@@ -190,6 +196,38 @@ func (s *Store) Claim(now time.Time) (Job, error) {
 func (s *Store) Stage(id int64, stage string) error {
 	_, err := s.db.Exec("UPDATE jobs SET stage=? WHERE id=? AND state='running'", stage, id)
 	return err
+}
+
+// Seal is the point of no return for a release. In one transaction it confirms
+// that the reviewed rules, settings and material still hold, then moves the job
+// past the reach of invalidate. Later edits and withdrawals commit immediately
+// and apply to the next version. False means the candidate needs a new review.
+func (s *Store) Seal(j Job, r Room, p Project) (bool, error) {
+	sealed := false
+	err := s.tx(func(tx *sql.Tx) error {
+		live, err := s.getProject(tx, p.ID)
+		if err != nil {
+			return err
+		}
+		room, err := s.getRoom(tx, live.Room)
+		if err != nil {
+			return err
+		}
+		var active bool
+		if err = tx.QueryRow("SELECT state='running' AND invalid=0 FROM jobs WHERE id=?", j.ID).Scan(&active); err != nil {
+			return err
+		}
+		if live.Paused || !active {
+			return ErrChanged
+		}
+		if live != p || instructions(room, live) != instructions(r, p) {
+			return nil
+		}
+		_, err = tx.Exec("UPDATE jobs SET stage='save' WHERE id=?", j.ID)
+		sealed = err == nil
+		return err
+	})
+	return sealed && err == nil, err
 }
 func (s *Store) Active(id int64) bool {
 	var ok bool
@@ -250,13 +288,20 @@ func (s *Store) Ideas(ctx context.Context, j Job, budget int, consume func([]Ide
 	}
 	return nil
 }
+
+// Finish records an outcome. When the job was invalidated meanwhile it queues
+// the remaining material again and returns ErrChanged: the caller must drop the
+// result, which may still describe withdrawn messages.
 func (s *Store) Finish(j Job, res Result, commit, url string, cause error, now time.Time) error {
-	return s.tx(func(tx *sql.Tx) error {
+	discarded := false
+	err := s.tx(func(tx *sql.Tx) error {
 		var invalid bool
 		if err := tx.QueryRow("SELECT invalid FROM jobs WHERE id=? AND state='running'", j.ID).Scan(&invalid); err != nil {
 			return err
 		}
-		if invalid || errors.Is(cause, ErrChanged) || errors.Is(cause, context.Canceled) || errors.Is(cause, ErrRunnerUnavailable) {
+		interrupted := errors.Is(cause, ErrChanged) || errors.Is(cause, context.Canceled) || errors.Is(cause, ErrRunnerUnavailable)
+		if invalid || interrupted {
+			discarded = !interrupted
 			stage := ""
 			if errors.Is(cause, ErrRunnerUnavailable) {
 				stage = "runner-wait"
@@ -288,6 +333,10 @@ func (s *Store) Finish(j Job, res Result, commit, url string, cause error, now t
 		_, err := tx.Exec("UPDATE jobs SET state=?,stage='',code=?,result=?,commit_id=?,url=?,ended=? WHERE id=?", state, code, string(encode(res)), commit, url, now.Unix(), j.ID)
 		return err
 	})
+	if err == nil && discarded {
+		return ErrChanged
+	}
+	return err
 }
 func (s *Store) History(pid string, before int64, limit int) ([]Job, error) {
 	out := []Job{}

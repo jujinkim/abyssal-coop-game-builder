@@ -36,7 +36,7 @@ func (s *Store) IssueBridgeKey(room, channel string, rotate bool) (string, error
 	if !ValidID.MatchString(room) || !ValidID.MatchString(channel) {
 		return "", ErrInvalid
 	}
-	guard := &s.guards(room).bridge
+	guard := s.bridgeGuard(room)
 	guard.Lock()
 	defer guard.Unlock()
 	r, l, err := s.Lookup(Link{Platform: Bridge, Channel: channel})
@@ -100,7 +100,7 @@ func (s *Store) WithBridge(token string, f func(Link, string) error) error {
 		}
 		return err
 	}
-	guard := &s.guards(room).bridge
+	guard := s.bridgeGuard(room)
 	guard.RLock()
 	defer guard.RUnlock()
 	// Recheck the credential under this room's lock, including after a wait.
