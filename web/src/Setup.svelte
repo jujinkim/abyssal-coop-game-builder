@@ -13,6 +13,7 @@
     ChevronRight,
   } from '@lucide/svelte';
   import {
+    agents,
     ui,
     tr,
     api,
@@ -292,36 +293,27 @@
           />
         </label>
       </div>
-      {#each ['codex', 'claude'] as name}
+      {#each agents as { id: name, label: title, key, keyURL, login }}
         {#if set.agent.provider === name || set.agent.fallback === name}
           <div class="section">
-            <h3>{name === 'codex' ? 'Codex' : 'Claude Code'}</h3>
+            <h3>{title}</h3>
             <p>
-              {(name === 'codex' ? env?.codex : env?.claude)?.version ??
+              {env?.[name]?.version ??
                 tr(
                   '호스트 CLI 없음 · 격리 이미지에 포함됩니다.',
                   'Host CLI missing · included in the runner.',
-                )}{(name === 'codex' ? env?.codexLogin : env?.claudeLogin)
-                ? tr(' · 개인 로그인 감지', ' · Personal login detected')
-                : ''}
+                )}{env?.[login] ? tr(' · 개인 로그인 감지', ' · Personal login detected') : ''}
             </p>
             <p>
               {tr(
                 '자동 작업에는 별도 API 키를 사용하며 제공자 요금이 발생할 수 있습니다.',
                 'Automation requires an API key. Provider usage charges may apply.',
               )}
-              <a
-                class="reference"
-                href={name === 'codex'
-                  ? 'https://platform.openai.com/api-keys'
-                  : 'https://platform.claude.com/settings/keys'}
-                target="_blank"
-                rel="noreferrer"
-              >
+              <a class="reference" href={keyURL} target="_blank" rel="noreferrer">
                 {tr('키 발급', 'Create API key')} ↗
               </a>
             </p>
-            <Secret {name} title={name === 'codex' ? 'OpenAI API key' : 'Anthropic API key'} />
+            <Secret {name} title={key} />
             <button
               class="button"
               disabled={busy}

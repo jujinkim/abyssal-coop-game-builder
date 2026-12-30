@@ -72,7 +72,7 @@ type App struct {
 	reports                 chan core.Cycle
 }
 
-var secretKeys = []string{"codex", "claude", "discord", "telegram", "cloudflare", "discordSecret", "telegramSecret"}
+var secretKeys = append(agent.Names(), "discord", "telegram", "cloudflare", "discordSecret", "telegramSecret")
 var accountID = regexp.MustCompile(`^[a-zA-Z0-9]{32}$`)
 var localImage = regexp.MustCompile(`^[a-z0-9][a-z0-9._/-]{0,120}:[a-zA-Z0-9_.-]{1,80}$`)
 
@@ -86,7 +86,7 @@ func Open(root string) (*App, error) {
 		return nil, err
 	}
 	a := &App{Store: s, Root: dir, Scratch: filepath.Join(dir, "scratch"), Instance: s.Vault.Hash("instance")[:14], signal: make(chan struct{}, 1), syncNow: make(chan struct{}, 1), probe: make(chan struct{}, 1), reports: make(chan core.Cycle, 64)}
-	a.cfg = Config{Settings: Settings{Language: "ko", Concurrent: 2, Minutes: 30, BridgePort: 41771, Default: core.AgentSettings{Provider: "codex"}}, Secrets: map[string]string{}}
+	a.cfg = Config{Settings: Settings{Language: "ko", Concurrent: 2, Minutes: 30, BridgePort: 41771, Default: core.AgentSettings{Provider: agent.Providers[0].Name}}, Secrets: map[string]string{}}
 	if err = s.Get("config", &a.cfg); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		s.Close()
 		return nil, err
@@ -216,7 +216,11 @@ func (a *App) Deny(c Config) []string {
 	return secrets
 }
 func (a *App) Docker(c Config) *agent.Docker {
-	return &agent.Docker{Instance: a.Instance, Keys: map[string]string{"codex": c.Secrets["codex"], "claude": c.Secrets["claude"]}, CustomImage: c.RunnerImage}
+	keys := map[string]string{}
+	for _, name := range agent.Names() {
+		keys[name] = c.Secrets[name]
+	}
+	return &agent.Docker{Instance: a.Instance, Keys: keys, CustomImage: c.RunnerImage}
 }
 func (a *App) Git(c Config) ship.Git {
 	return ship.Git{Root: filepath.Join(a.Root, "repos"), Scratch: a.Scratch, Deny: a.Deny(c)}

@@ -46,8 +46,6 @@ func (h *Hub) AddBridge(s *core.Store, port int) {
 	}
 }
 
-func (*Bridge) Name() string                                            { return core.Bridge }
-func (*Bridge) Member(context.Context, core.Link, string) (bool, error) { return false, core.ErrDenied }
 func (b *Bridge) Check(_ context.Context, l core.Link) error {
 	if !b.store.BridgeStatus(l, time.Now()).Connected {
 		return core.ErrUnavailable

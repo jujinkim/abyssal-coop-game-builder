@@ -6,11 +6,10 @@
 | --- | --- |
 | `ChatProvider` | `internal/chat`의 Discord Gateway, Telegram Bot API, 외부 봇 HTTP API. 입력 이벤트 변환, 권한 확인, 메시지와 투표 버튼 전송 |
 | `CommandRegistry` | `internal/chat/commands.go`의 Registry. 권한별 실행과 한국어·영어 도움말 |
-| `AgentProvider`, `AgentHook` | `internal/agent/adapters.go`. CLI 상태, 모델별 인자 구성, 결과와 진행·오류·사용량 이벤트 |
+| `AgentProvider`, `AgentHook` | `internal/agent/adapters.go`. 실행 요청 구성, 결과와 진행·오류·사용량 이벤트. 제공자별 인자, 인증, 허용 경로와 이벤트 해석은 `codex.go`, `claude.go`, `plugin.go`에 둡니다. |
 | `IsolationProvider` | `internal/agent/docker.go`. 일회용 컨테이너, 소스 사본, 자원 한도와 취소 |
 | `SourceProvider` | `internal/ship/git.go`. 게임별 bare Git, 임시 체크아웃, 후보 저장, 성공 브랜치 전환, ZIP과 백업 |
 | `DeploymentProvider` | `internal/ship/workers.go`, `tunnel.go`. 사전 검사, 배포와 상태 검증, 실패 시 복원 |
-| `HealthProvider` | `internal/app/runtime.go`. 호스트, 에이전트, 연결과 배포 상태 |
 
 ## 외부 봇 · HTTP v1
 
@@ -47,6 +46,12 @@ stdout에는 한 줄에 한 객체만 씁니다. `progress`와 `usage`는 선택
 ```
 
 어댑터는 이미지를 실행할 때 호스트의 홈 폴더, 인증 파일, Git 저장소, Docker 소켓을 전달하지 않습니다. 기본 제공 CLI만 호스트의 제한된 추론 중계 경로를 사용합니다. 새 어댑터는 컨텍스트 취소와 시간 초과를 전체 프로세스 트리에 전파하고, 비공개 작업 폴더와 잔여 컨테이너를 정리해야 합니다.
+
+## 새 기본 제공 에이전트
+
+1. `internal/agent`에 `codex.go`와 같은 형식의 `Provider` 정의를 추가하고 `provider.go`의 `Providers`에 등록합니다. 키 저장, 인증 확인, 터미널 설정과 추론 중계는 이 목록을 사용합니다.
+2. `internal/agent/runtime`의 `Dockerfile`에 CLI를 설치하고 `relay.mjs`에서 CLI가 중계 주소를 사용하게 설정합니다. 두 파일을 바꾸면 실행 이미지를 다시 준비해야 합니다.
+3. `web/src/model.svelte.ts`의 `agents`와 `Environment` 타입에 이름, 키 발급 주소와 추론 강도를 추가합니다.
 
 ## 게임 소스 계약
 

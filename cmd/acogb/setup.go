@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/jujinkim/abyssal-coop-game-builder/internal/agent"
 	"github.com/jujinkim/abyssal-coop-game-builder/internal/app"
 	"github.com/jujinkim/abyssal-coop-game-builder/internal/core"
 	"github.com/jujinkim/abyssal-coop-game-builder/internal/ship"
@@ -316,24 +318,23 @@ func (w *setupWizard) setup(local bool) error {
 	if err := w.save(1, "", ""); err != nil {
 		return err
 	}
-	preferred := 0
-	if w.cfg.Settings.Default.Provider == "claude" {
-		preferred = 1
+	names := agent.Names()
+	var labels []string
+	for i, p := range agent.Providers {
+		labels = append(labels, fmt.Sprintf("%d %s", i+1, p.Label))
 	}
-	agents := []string{"codex", "claude"}
-	i, err := w.choice(w.text("AI · 1 Codex  2 Claude Code", "Agent · 1 Codex  2 Claude Code"), agents, preferred)
+	i, err := w.choice(w.text("AI · ", "Agent · ")+strings.Join(labels, "  "), names, max(0, slices.Index(names, w.cfg.Settings.Default.Provider)))
 	if err != nil {
 		return err
 	}
-	agent := agents[i]
-	if w.cfg.Settings.Default.Provider != agent {
-		w.cfg.Settings.Default = core.AgentSettings{Provider: agent}
+	if w.cfg.Settings.Default.Provider != names[i] {
+		w.cfg.Settings.Default = core.AgentSettings{Provider: names[i]}
 	}
-	if err = w.credential(1, agent, []string{"OpenAI API key", "Anthropic API key"}[i]); err != nil {
+	if err = w.credential(1, names[i], agent.Providers[i].KeyLabel); err != nil {
 		return err
 	}
 	w.say("API 인증 확인 중…", "Checking API access…")
-	if err = w.post("agent", map[string]string{"name": agent}, nil); err != nil {
+	if err = w.post("agent", map[string]string{"name": names[i]}, nil); err != nil {
 		w.say("AI 키와 모델 목록 조회 권한을 확인하세요.", "Check the API key and model-list access.")
 		return err
 	}
@@ -350,7 +351,7 @@ func (w *setupWizard) setup(local bool) error {
 	if err = w.save(2, "", ""); err != nil {
 		return err
 	}
-	preferred = 0
+	preferred := 0
 	if !w.cfg.Configured["discord"] && w.cfg.Configured["telegram"] {
 		preferred = 1
 	}

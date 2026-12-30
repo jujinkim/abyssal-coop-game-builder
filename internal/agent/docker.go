@@ -12,10 +12,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -224,13 +226,8 @@ func (w *writer) busy(id, status int) error {
 	return nil
 }
 func (d *Docker) forward(ctx context.Context, provider string, f frame, w *writer) error {
-	var origin string
-	switch {
-	case provider == "codex" && f.Route == "/v1/responses":
-		origin = "https://api.openai.com"
-	case provider == "claude" && (f.Route == "/v1/messages" || f.Route == "/v1/messages/count_tokens"):
-		origin = "https://api.anthropic.com"
-	default:
+	api := Find(provider)
+	if api == nil || !slices.Contains(api.routes, f.Route) {
 		return core.ErrDenied
 	}
 	if len(f.Data) > 12<<20 || !json.Valid(f.Data) || len(f.Beta) > 2048 || strings.ContainsAny(f.Beta, "\r\n") {
@@ -251,20 +248,17 @@ func (d *Docker) forward(ctx context.Context, provider string, f frame, w *write
 	}
 	var res *http.Response
 	for attempt := 0; ; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, "POST", origin+f.Route, bytes.NewReader(f.Data))
+		req, err := http.NewRequestWithContext(ctx, "POST", api.origin+f.Route, bytes.NewReader(f.Data))
 		if err != nil {
 			return core.ErrAgent
 		}
 		req.Header.Set("Content-Type", "application/json")
-		if provider == "codex" {
-			req.Header.Set("Authorization", "Bearer "+key)
-			req.Header.Set("Accept", "text/event-stream")
-		} else {
-			req.Header.Set("x-api-key", key)
-			req.Header.Set("anthropic-version", "2023-06-01")
-			if f.Beta != "" {
-				req.Header.Set("anthropic-beta", f.Beta)
-			}
+		api.sign(req.Header, key)
+		if api.accept != "" {
+			req.Header.Set("Accept", api.accept)
+		}
+		if api.beta != "" && f.Beta != "" {
+			req.Header.Set(api.beta, f.Beta)
 		}
 		res, err = client.Do(req)
 		if err != nil {
@@ -457,7 +451,7 @@ func (d *Docker) Execute(ctx context.Context, p core.Process, output io.Writer) 
 		return core.ErrSandbox
 	}
 	if !p.ReadOnly {
-		if err = core.Inspect(scratch, []string{d.Keys["codex"], d.Keys["claude"]}, false); err != nil {
+		if err = core.Inspect(scratch, slices.Collect(maps.Values(d.Keys)), false); err != nil {
 			return err
 		}
 		// Both trees are private throwaway checkouts. Published source is immutable.

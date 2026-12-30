@@ -24,7 +24,6 @@ func NewDiscord(token string) *Discord {
 	s.Client.Timeout = 12 * time.Second
 	return &Discord{session: s}
 }
-func (*Discord) Name() string { return core.Discord }
 func fromDiscord(m *d.Message) core.Incoming {
 	in := core.Incoming{Link: core.Link{Platform: core.Discord, Channel: m.ChannelID, Guild: m.GuildID}, ID: m.ID, At: m.Timestamp, Text: m.Content}
 	if m.Author == nil || m.Author.Bot || m.WebhookID != "" || m.GuildID == "" || m.Type != d.MessageTypeDefault && m.Type != d.MessageTypeReply {
@@ -126,13 +125,6 @@ func (p *Discord) Send(ctx context.Context, l core.Link, n core.Notice) error {
 		return core.ErrUnavailable
 	}
 	return nil
-}
-func (p *Discord) Member(ctx context.Context, l core.Link, user string) (bool, error) {
-	perms, err := p.session.UserChannelPermissions(user, l.Channel, d.WithContext(ctx))
-	if err != nil {
-		return false, core.ErrDenied
-	}
-	return perms&d.PermissionViewChannel != 0, nil
 }
 func (p *Discord) Check(ctx context.Context, l core.Link) error {
 	opt := d.WithContext(ctx)

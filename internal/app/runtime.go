@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"maps"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,58 +34,23 @@ func (a *App) Environment(ctx context.Context) map[string]any {
 		res[key] = err == nil
 	}
 	res["engine"] = status == core.DockerReady || status == core.RunnerMissing || status == core.CustomRunnerMissing
-	for _, name := range []string{"codex", "claude"} {
-		adapter := agent.Adapter{Provider: name, Sandbox: d, HasKey: c.Secrets[name] != ""}
-		av := adapter.Detect(ctx)
-		res[name] = av
+	for _, p := range agent.Providers {
+		av := agent.Adapter{Provider: p.Name, Sandbox: d, HasKey: c.Secrets[p.Name] != ""}.Detect(ctx)
+		res[p.Name] = av
 		if av.Installed {
-			args := []string{"login", "status"}
-			if name == "claude" {
-				args = []string{"auth", "status", "--json"}
-			}
-			res[name+"Login"] = exec.CommandContext(ctx, name, args...).Run() == nil
+			res[p.Name+"Login"] = p.LoggedIn(ctx)
 		}
 	}
 	return res
 }
 func (a *App) agentCheck(ctx context.Context, c Config, name string) error {
-	if name != "codex" && name != "claude" {
-		if c.RunnerImage == "" {
-			return core.ErrAuth
-		}
-		return a.Docker(c).Check(ctx)
+	if p := agent.Find(name); p != nil {
+		return p.CheckKey(ctx, c.Secrets[name])
 	}
-	key := c.Secrets[name]
-	if key == "" {
+	if c.RunnerImage == "" {
 		return core.ErrAuth
 	}
-	url := "https://api.openai.com/v1/models"
-	if name == "claude" {
-		url = "https://api.anthropic.com/v1/models?limit=1"
-	}
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return core.ErrInvalid
-	}
-	if name == "codex" {
-		req.Header.Set("Authorization", "Bearer "+key)
-	} else {
-		req.Header.Set("x-api-key", key)
-		req.Header.Set("anthropic-version", "2023-06-01")
-	}
-	client := http.Client{Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.Do(req)
-	if err != nil {
-		return core.ErrUnavailable
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == 401 || resp.StatusCode == 403 {
-		return core.ErrAuth
-	}
-	if resp.StatusCode != 200 {
-		return core.ErrUnavailable
-	}
-	return nil
+	return a.Docker(c).Check(ctx)
 }
 
 // Wrangler starts a whole Node process. Reuse a successful check for a while,
@@ -376,8 +340,8 @@ func (a *App) engine(c Config, t *ship.Tunnel, p core.Project) *core.Engine {
 	g := a.Git(c)
 	hub := a.Hub(c)
 	providers := map[string]core.AgentProvider{}
-	for _, name := range []string{"codex", "claude", c.Default.Provider, c.Default.Fallback, p.Agent.Provider, p.Agent.Fallback} {
-		if name == "" || name != "codex" && name != "claude" && c.RunnerImage == "" {
+	for _, name := range append(agent.Names(), c.Default.Provider, c.Default.Fallback, p.Agent.Provider, p.Agent.Fallback) {
+		if name == "" || agent.Find(name) == nil && c.RunnerImage == "" {
 			continue
 		}
 		providers[name] = agent.Adapter{Provider: name, Sandbox: d, HasKey: c.Secrets[name] != ""}

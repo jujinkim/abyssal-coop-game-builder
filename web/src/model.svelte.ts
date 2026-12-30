@@ -121,6 +121,25 @@ export type Environment = {
   codex: Availability;
   claude: Availability;
 };
+// Matches the definitions in internal/agent.
+export const agents = [
+  {
+    id: 'codex',
+    label: 'Codex',
+    key: 'OpenAI API key',
+    keyURL: 'https://platform.openai.com/api-keys',
+    login: 'codexLogin',
+    efforts: ['low', 'medium', 'high', 'xhigh'],
+  },
+  {
+    id: 'claude',
+    label: 'Claude Code',
+    key: 'Anthropic API key',
+    keyURL: 'https://platform.claude.com/settings/keys',
+    login: 'claudeLogin',
+    efforts: ['low', 'medium', 'high', 'max'],
+  },
+] as const;
 type Availability = { installed: boolean; authenticated: boolean; version?: string };
 export const emptyAgent = (): Agent => ({ provider: '', model: '', effort: '', fallback: '' });
 export const newProject = (room = ''): Project => ({

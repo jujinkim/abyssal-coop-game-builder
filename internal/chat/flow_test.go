@@ -126,10 +126,6 @@ type localBuilder struct {
 	broken, revise                      bool
 }
 
-func (*localBuilder) Name() string { return "fixture" }
-func (*localBuilder) Detect(context.Context) core.Availability {
-	return core.Availability{Installed: true, Authenticated: true}
-}
 func (b *localBuilder) Run(_ context.Context, r core.Request, _ core.AgentHook) (core.Result, error) {
 	for _, secret := range []string{"SecretNickname", "TGAuthor", "569812345678", "private-token", "mysecret@example.org", "discord.com/channels/", "embedded-test-secret"} {
 		if strings.Contains(r.Prompt, secret) {

@@ -230,10 +230,8 @@ type Notice struct {
 	Poll *Poll
 }
 type ChatProvider interface {
-	Name() string
 	Listen(context.Context, func(context.Context, Incoming) error) error
 	Send(context.Context, Link, Notice) error
-	Member(context.Context, Link, string) (bool, error)
 	Check(context.Context, Link) error
 }
 type Decision struct {
@@ -260,15 +258,7 @@ type Request struct {
 	Prompt    string
 	Settings  AgentSettings
 }
-type Availability struct {
-	Installed     bool     `json:"installed"`
-	Authenticated bool     `json:"authenticated"`
-	Version       string   `json:"version,omitempty"`
-	Balance       *float64 `json:"balance,omitempty"`
-}
 type AgentProvider interface {
-	Name() string
-	Detect(context.Context) Availability
 	// Cancellation is propagated through ctx to the entire isolation unit.
 	Run(context.Context, Request, AgentHook) (Result, error)
 }
@@ -312,7 +302,6 @@ type Health struct {
 	Deployment string       `json:"deployment"`
 	Chat       string       `json:"chat"`
 }
-type HealthProvider interface{ Health(context.Context) Health }
 type Command struct {
 	Name            string
 	Required        Role

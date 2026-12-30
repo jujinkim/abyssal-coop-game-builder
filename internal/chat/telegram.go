@@ -24,7 +24,6 @@ type Telegram struct {
 func NewTelegram(token string) *Telegram {
 	return &Telegram{token: token, endpoint: "https://api.telegram.org"}
 }
-func (*Telegram) Name() string { return core.Telegram }
 
 type tgUser struct {
 	ID       int64  `json:"id"`
@@ -201,10 +200,6 @@ func (p *Telegram) status(ctx context.Context, l core.Link, user string) (string
 		m.Status = "member"
 	}
 	return m.Status, err
-}
-func (p *Telegram) Member(ctx context.Context, l core.Link, user string) (bool, error) {
-	role, err := p.status(ctx, l, user)
-	return role == "member" || role == "creator" || role == "administrator", err
 }
 func (p *Telegram) Check(ctx context.Context, l core.Link) error {
 	var me tgUser
