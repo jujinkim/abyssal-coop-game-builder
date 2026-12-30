@@ -89,4 +89,4 @@ export function api(state) {
 3. `Healthy(ctx, rel)`에서 `/__acogb/status`가 캐시 없이 기대한 커밋을 반환하는지 확인합니다. 상태 검증 뒤에만 엔진이 성공 브랜치와 DB를 갱신합니다.
 4. `Rollback(ctx, rel)`에서 `rel.Previous`를 복원하고 상태를 검증합니다. 이전 버전이 없다면 이번 시도의 후보만 격리하세요. 실패는 숨기지 말고 `ErrRollback`으로 보고합니다.
 
-새 호스팅 상수와 `Project.Valid`, `internal/app/runtime.go`의 엔진 조립과 상태 검사, `internal/core/prompt.go`의 고정 제약, 로컬 `ProjectFields.svelte`와 타입을 함께 갱신합니다. 호스팅은 원격 방장 명령으로 수정할 수 없도록 유지하세요. `internal/ship/local_test.go`와 `internal/chat/flow_test.go`를 토대로 정상 배포, 사전 검사 실패, 배포 후 장애, 복원과 임시 파일 정리를 검증하세요.
+새 호스팅 상수와 `Project.Valid`, `internal/app/runtime.go`의 엔진 조립, `internal/app/health.go`의 상태 검사, `internal/core/prompt.go`의 고정 제약, 로컬 `ProjectFields.svelte`와 타입을 함께 갱신합니다. 호스팅은 원격 방장 명령으로 수정할 수 없도록 유지하세요. `internal/ship/local_test.go`와 `internal/chat/flow_test.go`를 토대로 정상 배포, 사전 검사 실패, 배포 후 장애, 복원과 임시 파일 정리를 검증하세요.
