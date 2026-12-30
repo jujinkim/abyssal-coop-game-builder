@@ -375,6 +375,101 @@ func (a *App) SaveRoom(v RoomChange) (core.Room, error) {
 	a.syncSoon()
 	return r, nil
 }
+
+// SaveProject creates a game when the ID is empty.
+func (a *App) SaveProject(p core.Project) (core.Project, error) {
+	if p.ID == "" {
+		p.ID = core.ID()
+	}
+	if core.HasSecret([]byte(p.Name+p.Rules), a.Deny(a.Config())) {
+		return p, core.ErrInvalid
+	}
+	if err := a.Store.Configure(p, time.Now()); err != nil {
+		return p, err
+	}
+	a.syncSoon()
+	return p, nil
+}
+
+// Act runs a command from the authenticated local console.
+func (a *App) Act(cmd core.Action) error {
+	if core.HasSecret([]byte(cmd.Value), a.Deny(a.Config())) {
+		return core.ErrInvalid
+	}
+	cmd.ID = ""
+	if err := a.Store.Apply(core.Admin, cmd, time.Now()); err != nil {
+		return err
+	}
+	if cmd.Kind == "start-game" {
+		a.requestCheck()
+	}
+	a.syncSoon()
+	return nil
+}
+
+// Enable starts or stops the service. A room without a game must be named in
+// waitingRoom, which confirms that it starts by collecting chat.
+func (a *App) Enable(on bool, waitingRoom string) error {
+	c := a.Config()
+	begin := false
+	if on {
+		var err error
+		if begin, err = a.readyToStart(waitingRoom); err != nil {
+			return err
+		}
+		c.Step = 6
+		c.Revoke = ""
+	}
+	c.Enabled = on
+	if begin {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if err := a.Store.BeginWaiting(waitingRoom, c, time.Now()); err != nil {
+			return err
+		}
+		a.setConfig(c)
+	} else if err := a.persist(c); err != nil {
+		return err
+	}
+	a.syncSoon()
+	return nil
+}
+func (a *App) readyToStart(waitingRoom string) (begin bool, err error) {
+	rooms, err := a.Store.Rooms()
+	if err != nil || len(rooms) == 0 {
+		return false, core.ErrInvalid
+	}
+	for _, room := range rooms {
+		if len(room.Links) == 0 {
+			return false, core.ErrInvalid
+		}
+		if room.Default != "" {
+			continue
+		}
+		waiting, err := a.Store.Waiting(room.ID, time.Now())
+		if err != nil {
+			return false, err
+		}
+		if waiting == nil {
+			if waitingRoom != room.ID {
+				return false, core.ErrInvalid
+			}
+			begin = true
+		}
+	}
+	return begin, nil
+}
+func (a *App) Invite(ctx context.Context, id string) error {
+	c := a.Config()
+	if !c.Enabled {
+		return core.ErrInvalid
+	}
+	room, err := a.Store.Room(id)
+	if err != nil {
+		return core.ErrUnknown
+	}
+	return a.Hub(c).Broadcast(ctx, room, chat.Invitation(room.Language))
+}
 func (a *App) syncSoon() {
 	select {
 	case a.syncNow <- struct{}{}:
