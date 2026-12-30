@@ -12,6 +12,9 @@ import (
 	"github.com/jujinkim/abyssal-coop-game-builder/internal/core"
 )
 
+// Another bot in the same chat may own a command this registry does not know.
+var errUnregistered = errors.New("unregistered command")
+
 type Registry struct{ commands []core.Command }
 
 func (g *Registry) Register(c core.Command) { g.commands = append(g.commands, c) }
@@ -42,7 +45,7 @@ func (g *Registry) Execute(ctx context.Context, r core.Room, role core.Role, tex
 			return c.Apply(ctx, r, arg)
 		}
 	}
-	return core.Notice{}, core.ErrUnknown
+	return core.Notice{}, errUnregistered
 }
 func Invitation(lang string) core.Notice {
 	return core.Notice{Join: true, Text: core.Local(lang,
@@ -191,7 +194,7 @@ func (h *Handler) Receive(ctx context.Context, in core.Incoming) error {
 		if e == nil && key == "help" && l.Platform == core.Bridge {
 			notice.Text += core.Local(r.Language, "\n!agree  안내 확인 후 참여 동의\n!vote 투표ID 보기번호  투표", "\n!agree  Consent after reading the invitation\n!vote poll-id option-number  Vote")
 		}
-		if e == core.ErrUnknown {
+		if e == errUnregistered {
 			return nil
 		}
 		if e != nil {

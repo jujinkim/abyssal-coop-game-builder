@@ -160,7 +160,8 @@ func (s *Store) Ask(ctx context.Context, j Job, r Room, name string, q Question,
 	}
 	left := int(time.Until(end).Seconds())
 	msg += fmt.Sprintf("\n\n%02d:%02d %s", left/60, left%60, Local(r.Language, "남음", "left"))
-	if err = send(until, r, Notice{Text: msg, Poll: &p}); err != nil {
+	// One disconnected chat must not end the vote for everyone else.
+	if err = send(until, r, Notice{Text: msg, Poll: &p}); err != nil && !errors.Is(err, ErrPartial) {
 		return s.ClosePoll(p, true, time.Now())
 	}
 	<-until.Done()

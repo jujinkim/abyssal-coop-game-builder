@@ -216,8 +216,9 @@ func TestTwoPlatformsTwoReleases(t *testing.T) {
 	addr.Close()
 	start := time.Now().Add(-5 * time.Second).Truncate(time.Second)
 	must(t, s.SaveProject(p, start))
+	// With no chat reachable, the first job's question resolves without a wait.
 	logs := &recorder{broken: true}
-	other := &recorder{}
+	other := &recorder{broken: true}
 	hub := &Hub{Providers: map[string]core.ChatProvider{core.Discord: logs, core.Telegram: other}}
 	h := NewHandler(s, hub, nil)
 	for i, link := range r.Links {
@@ -275,7 +276,7 @@ func TestTwoPlatformsTwoReleases(t *testing.T) {
 		t.Fatal("failed to re-review changed rules", a.reviews)
 	}
 	content("moon pears 1")
-	logs.broken = false
+	logs.broken, other.broken = false, false
 	send := func(id string) { in.ID = id; in.Text = "brighter fruit"; must(t, h.Receive(ctx, in)) }
 	send("2")
 	must(t, run(1))
@@ -366,6 +367,8 @@ func TestFirstGameFromCollectedChat(t *testing.T) {
 	if len(tg.sent) != 1 || !strings.Contains(tg.sent[0], "3 messages") {
 		t.Fatal("missing waiting status")
 	}
+	// With no chat reachable, the first job's question resolves without a wait.
+	tg.broken = true
 	if j, err := s.Claim(now); err != nil || j.ID != 0 {
 		t.Fatal("development began before selection")
 	}

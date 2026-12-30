@@ -100,18 +100,25 @@ func (h *Hub) Broadcast(ctx context.Context, r core.Room, n core.Notice) error {
 			done <- p.Send(send, l, n)
 		}()
 	}
-	var result error
+	delivered := 0
+wait:
 	for range r.Links {
 		select {
 		case e := <-done:
-			if e != nil {
-				result = core.ErrUnavailable
+			if e == nil {
+				delivered++
 			}
 		case <-send.Done():
-			return core.ErrUnavailable
+			break wait
 		}
 	}
-	return result
+	switch delivered {
+	case len(r.Links):
+		return nil
+	case 0:
+		return core.ErrUnavailable
+	}
+	return core.ErrPartial
 }
 func (h *Hub) failure(name string, down bool) {
 	h.mu.Lock()

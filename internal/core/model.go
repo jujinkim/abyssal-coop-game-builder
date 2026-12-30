@@ -4,6 +4,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"regexp"
 	"strings"
@@ -37,6 +38,8 @@ var (
 	ErrSource            = errors.New("source")
 	ErrExpired           = errors.New("expired")
 	ErrUnavailable       = errors.New("unavailable")
+	// ErrPartial is an ErrUnavailable where at least one chat got the message.
+	ErrPartial = fmt.Errorf("some chats: %w", ErrUnavailable)
 )
 
 func Code(err error) string {

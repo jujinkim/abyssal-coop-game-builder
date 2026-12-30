@@ -178,7 +178,7 @@ func (s *Store) Route(r Room, text string) (Project, string, bool, error) {
 		return Project{}, "", false, ErrUnknown
 	}
 	if p.Paused {
-		return p, "", false, ErrPaused
+		return p, "", len(match) > 0, ErrPaused
 	}
 	return p, text, len(match) > 0, nil
 }
@@ -220,6 +220,10 @@ func (s *Store) Collect(ctx context.Context, in Incoming, now time.Time) (bool, 
 	}
 	p, body, explicit, err := s.Route(r, text)
 	if err != nil {
+		// Ordinary conversation is not a request. Only a tag deserves a reply.
+		if !explicit {
+			return false, nil
+		}
 		return false, err
 	}
 	if !explicit && !p.Daily {
