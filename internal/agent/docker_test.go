@@ -1,0 +1,177 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jujinkim/abyssal-coop-game-builder/internal/core"
+)
+
+func dockerFixture(t *testing.T) (*Docker, string) {
+	t.Helper()
+	if os.Getenv("ACOGB_CONTAINER_TEST") != "1" {
+		t.Skip("Set ACOGB_CONTAINER_TEST=1 for isolated Docker checks")
+	}
+	dir := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	d := &Docker{Instance: "test-" + core.ID(), Keys: map[string]string{"codex": "synthetic-api-credential", "claude": "synthetic-api-credential"}}
+	if err := d.Check(t.Context()); err != nil {
+		if err = d.Prepare(t.Context(), t.TempDir()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return d, dir
+}
+func TestNetworklessWorkspace(t *testing.T) {
+	d, dir := dockerFixture(t)
+	if err := os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("readable"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	os.Setenv("ACOGB_PRIVATE_VALUE", "private")
+	defer os.Unsetenv("ACOGB_PRIVATE_VALUE")
+	var out bytes.Buffer
+	ctx, end := context.WithTimeout(t.Context(), 25*time.Second)
+	defer end()
+	err := d.Execute(ctx, core.Process{Program: "node", Args: []string{"-e", `
+ const fs=require("fs")
+ if(process.getuid()===0 || Object.keys(require("os").networkInterfaces()).some(k=>k!=="lo") || process.env.ACOGB_PRIVATE_VALUE || fs.existsSync("/var/run/docker.sock"))process.exit(1)
+ try{fs.writeFileSync("/source/leak","x");process.exit(1)}catch{}
+ fs.writeFileSync("result.txt",fs.readFileSync("hello.txt"))
+ console.log("ok")
+ `}, Dir: dir}, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "result.txt")); err != nil || string(got) != "readable" || out.String() != "ok\n" {
+		t.Fatal(out.String(), err)
+	}
+	ctx, end = context.WithTimeout(t.Context(), 400*time.Millisecond)
+	defer end()
+	err = d.Execute(ctx, core.Process{Program: "node", Args: []string{"-e", "setTimeout(()=>{},60000)"}, Dir: dir}, io.Discard)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	b, err := exec.Command("docker", "ps", "-aq", "--filter", "label=acogb.job="+d.Instance).Output()
+	if err != nil || len(b) > 0 {
+		t.Fatal("orphan", err)
+	}
+}
+
+type localAPI func(*http.Request) (*http.Response, error)
+
+func (l localAPI) RoundTrip(r *http.Request) (*http.Response, error) { return l(r) }
+func TestCLIProxyAuthBoundary(t *testing.T) {
+	for _, name := range []string{"codex", "claude"} {
+		t.Run(name, func(t *testing.T) {
+			d, dir := dockerFixture(t)
+			called := false
+			d.Client = &http.Client{Transport: localAPI(func(r *http.Request) (*http.Response, error) {
+				data, _ := io.ReadAll(r.Body)
+				if !strings.Contains(r.Header.Get("Authorization")+r.Header.Get("x-api-key"), "synthetic-api-credential") || bytes.Contains(data, []byte("synthetic-api-credential")) {
+					t.Error("credential boundary")
+				}
+				called = true
+				return &http.Response{StatusCode: 401, Body: io.NopCloser(strings.NewReader(""))}, nil
+			})}
+			a := Adapter{Provider: name, HasKey: true, Sandbox: d}
+			ctx, end := context.WithTimeout(t.Context(), 20*time.Second)
+			defer end()
+			_, err := a.Run(ctx, core.Request{Phase: "plan", Workspace: dir, Prompt: "Return JSON only."}, nil)
+			if !called || !errors.Is(err, core.ErrAuth) {
+				t.Fatal("missing intercepted API call", called, err)
+			}
+		})
+	}
+}
+func TestAdapters(t *testing.T) {
+	for _, name := range []string{"codex", "claude", "extension"} {
+		a := Adapter{Provider: name}
+		req := core.Request{Phase: "plan", Settings: core.AgentSettings{Model: "model", Effort: "high"}}
+		p, err := a.process(req)
+		if err != nil || !p.ReadOnly {
+			t.Fatal(p, err)
+		}
+		body := `{"summary":"changed","approved":true}`
+		var input string
+		switch name {
+		case "claude":
+			input = fmt.Sprintf(`{"type":"result","result":%q,"usage":{"input_tokens":3,"output_tokens":2}}`, body)
+		case "codex":
+			input = fmt.Sprintf(`{"type":"item.completed","item":{"type":"agent_message","text":%q}}
+{"type":"turn.completed","usage":{"input_tokens":3,"output_tokens":2}}`, body)
+		default:
+			input = `{"version":1,"type":"usage","tokens":5}
+{"version":1,"type":"result","result":` + body + "}"
+		}
+		res, err := a.parse(t.Context(), []byte(input), nil)
+		if err != nil || !res.Approved || res.Tokens != 5 {
+			t.Fatal(name, res, err)
+		}
+	}
+}
+
+func TestCLIExecutesEditFromLocalModelStream(t *testing.T) {
+	const answer = `{\"summary\":\"night shift\",\"decisions\":[],\"approved\":true}`
+	for _, name := range []string{"codex", "claude"} {
+		t.Run(name, func(t *testing.T) {
+			d, dir := dockerFixture(t)
+			var calls atomic.Int32
+			d.Client = &http.Client{Transport: localAPI(func(r *http.Request) (*http.Response, error) {
+				var payload strings.Builder
+				event := func(typ, obj string) { fmt.Fprintf(&payload, "event: %s\ndata: %s\n\n", typ, obj) }
+				first := calls.Add(1) == 1
+				if first && name == "codex" {
+					event("response.created", `{"type":"response.created","response":{"id":"resp_1","object":"response","status":"in_progress","output":[]}}`)
+					event("response.output_item.added", `{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"exec_command","arguments":""}}`)
+					event("response.output_item.done", `{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"exec_command","arguments":"{\"cmd\":\"printf edited > candidate.txt\"}"}}`)
+					event("response.completed", `{"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}}`)
+				} else if first {
+					event("message_start", `{"type":"message_start","message":{"id":"msg_start","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":2,"output_tokens":1}}}`)
+					event("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_demo","name":"Bash","input":{}}}`)
+					event("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"printf edited > candidate.txt\"}"}}`)
+					event("content_block_stop", `{"type":"content_block_stop","index":0}`)
+					event("message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":3}}`)
+					event("message_stop", `{"type":"message_stop"}`)
+				} else if name == "codex" {
+					event("response.created", `{"type":"response.created","response":{"id":"resp_demo","object":"response","status":"in_progress","output":[]}}`)
+					event("response.output_item.added", `{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"m1","status":"in_progress","role":"assistant","content":[]}}`)
+					event("response.output_text.delta", `{"type":"response.output_text.delta","item_id":"m1","output_index":0,"content_index":0,"delta":"`+answer+`"}`)
+					event("response.output_item.done", `{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"m1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"`+answer+`"}]}}`)
+					event("response.completed", `{"type":"response.completed","response":{"id":"resp_demo","object":"response","status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}}`)
+				} else {
+					event("message_start", `{"type":"message_start","message":{"id":"msg_example","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":2,"output_tokens":1}}}`)
+					event("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
+					event("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"`+answer+`"}}`)
+					event("content_block_stop", `{"type":"content_block_stop","index":0}`)
+					event("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":3}}`)
+					event("message_stop", `{"type":"message_stop"}`)
+				}
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(payload.String()))}, nil
+			})}
+			a := Adapter{Provider: name, HasKey: true, Sandbox: d}
+			ctx, end := context.WithTimeout(t.Context(), 30*time.Second)
+			defer end()
+			res, err := a.Run(ctx, core.Request{Phase: "develop", Workspace: dir, Prompt: "Create candidate.txt in the workspace, then return JSON only."}, nil)
+			if err != nil || res.Summary != "night shift" || !res.Approved {
+				t.Fatal(res, err)
+			}
+			data, e := os.ReadFile(filepath.Join(dir, "candidate.txt"))
+			if e != nil || strings.TrimSpace(string(data)) != "edited" || calls.Load() < 2 {
+				t.Fatal("expected a real CLI file edit", e, calls.Load())
+			}
+		})
+	}
+}

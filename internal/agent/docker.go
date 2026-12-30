@@ -1,0 +1,349 @@
+// Package agent runs untrusted game work in disposable Linux containers.
+// On macOS and Windows the same boundary is provided by Docker Desktop.
+package agent
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"embed"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jujinkim/abyssal-coop-game-builder/internal/core"
+)
+
+//go:embed runtime/*
+var Runtime embed.FS
+
+func Image() string {
+	h := sha256.New()
+	files, _ := Runtime.ReadDir("runtime")
+	for _, f := range files {
+		data, _ := Runtime.ReadFile("runtime/" + f.Name())
+		h.Write(data)
+	}
+	return fmt.Sprintf("acogb-runner:%x", h.Sum(nil)[:8])
+}
+
+type Docker struct {
+	Instance string
+	Keys     map[string]string
+	Client   *http.Client
+	// Custom images are local administrator choices for process plugins.
+	CustomImage string
+}
+
+func (d *Docker) Image() string {
+	if d.CustomImage != "" {
+		return d.CustomImage
+	}
+	return Image()
+}
+func (d *Docker) Prepare(ctx context.Context, root string) error {
+	if d.CustomImage != "" {
+		return d.Check(ctx)
+	}
+	dir, err := os.MkdirTemp(root, "runner-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	files, err := Runtime.ReadDir("runtime")
+	if err != nil {
+		return err
+	}
+	for _, f := range files {
+		data, err := Runtime.ReadFile("runtime/" + f.Name())
+		if err != nil {
+			return err
+		}
+		if err = os.WriteFile(filepath.Join(dir, f.Name()), data, 0600); err != nil {
+			return err
+		}
+	}
+	cmd := exec.CommandContext(ctx, "docker", "build", "--tag", Image(), ".")
+	cmd.Dir = dir
+	if cmd.Run() != nil {
+		return core.ErrSandbox
+	}
+	return d.Check(ctx)
+}
+func (d *Docker) Check(ctx context.Context) error {
+	if !core.ValidID.MatchString(d.Instance) {
+		return core.ErrSandbox
+	}
+	if exec.CommandContext(ctx, "docker", "image", "inspect", d.Image()).Run() != nil {
+		return core.ErrSandbox
+	}
+	return nil
+}
+func (d *Docker) Cleanup(ctx context.Context) error {
+	if !core.ValidID.MatchString(d.Instance) {
+		return core.ErrSandbox
+	}
+	b, err := exec.CommandContext(ctx, "docker", "ps", "-aq", "--filter", "label=acogb.job="+d.Instance).Output()
+	if err != nil {
+		return core.ErrSandbox
+	}
+	if ids := strings.Fields(string(b)); len(ids) > 0 {
+		return exec.CommandContext(ctx, "docker", append([]string{"rm", "-f"}, ids...)...).Run()
+	}
+	return nil
+}
+func SandboxArgs(dir, name, label string) []string {
+	uid, gid := os.Getuid(), os.Getgid()
+	if uid <= 0 || gid <= 0 {
+		uid, gid = 1000, 1000
+	}
+	return []string{"run", "--rm", "-i", "--init", "--name", name, "--label", label,
+		"--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+		"--pids-limit=160", "--cpus=2", "--memory=1536m", "--memory-swap=1536m",
+		"--ulimit", "nofile=1024:1024", "--ulimit", "fsize=268435456:268435456",
+		"--log-driver=none", "--user", fmt.Sprintf("%d:%d", uid, gid),
+		"--tmpfs", "/work:rw,exec,nosuid,nodev,size=256m,mode=1777",
+		"--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=256m,mode=1777",
+		"--mount", "type=bind,src=" + dir + ",dst=/source,readonly"}
+}
+
+type frame struct {
+	Kind   string `json:"kind"`
+	Data   []byte `json:"data,omitempty"`
+	ID     int    `json:"id,omitempty"`
+	Code   int    `json:"code"`
+	Name   string `json:"name,omitempty"`
+	Route  string `json:"route,omitempty"`
+	Status int    `json:"status,omitempty"`
+	Type   string `json:"type,omitempty"`
+	Beta   string `json:"beta,omitempty"`
+}
+type writer struct {
+	mu      sync.Mutex
+	encoder *json.Encoder
+}
+
+func (w *writer) send(v frame) error { w.mu.Lock(); defer w.mu.Unlock(); return w.encoder.Encode(v) }
+func (d *Docker) forward(ctx context.Context, provider string, f frame, w *writer) error {
+	var origin string
+	switch {
+	case provider == "codex" && f.Route == "/v1/responses":
+		origin = "https://api.openai.com"
+	case provider == "claude" && (f.Route == "/v1/messages" || f.Route == "/v1/messages/count_tokens"):
+		origin = "https://api.anthropic.com"
+	default:
+		return core.ErrDenied
+	}
+	if len(f.Data) > 12<<20 || !json.Valid(f.Data) || len(f.Beta) > 2048 || strings.ContainsAny(f.Beta, "\r\n") {
+		return core.ErrDenied
+	}
+	key := d.Keys[provider]
+	if key == "" {
+		return core.ErrAuth
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", origin+f.Route, bytes.NewReader(f.Data))
+	if err != nil {
+		return core.ErrAgent
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if provider == "codex" {
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Accept", "text/event-stream")
+	} else {
+		req.Header.Set("x-api-key", key)
+		req.Header.Set("anthropic-version", "2023-06-01")
+		if f.Beta != "" {
+			req.Header.Set("anthropic-beta", f.Beta)
+		}
+	}
+	client := http.Client{Timeout: 10 * time.Minute}
+	if d.Client != nil {
+		client = *d.Client
+	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	res, err := client.Do(req)
+	if err != nil {
+		return core.ErrAgent
+	}
+	defer res.Body.Close()
+	if res.StatusCode == 401 || res.StatusCode == 403 {
+		return core.ErrAuth
+	}
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		return core.ErrAgent
+	}
+	typ := "application/json"
+	if strings.HasPrefix(res.Header.Get("Content-Type"), "text/event-stream") {
+		typ = "text/event-stream"
+	}
+	if err = w.send(frame{Kind: "head", ID: f.ID, Status: res.StatusCode, Type: typ}); err != nil {
+		return core.ErrAgent
+	}
+	buf := make([]byte, 32<<10)
+	for {
+		n, e := res.Body.Read(buf)
+		if n > 0 {
+			if err = w.send(frame{Kind: "chunk", ID: f.ID, Data: buf[:n]}); err != nil {
+				return core.ErrAgent
+			}
+		}
+		if e == io.EOF {
+			break
+		}
+		if e != nil {
+			return core.ErrAgent
+		}
+	}
+	return w.send(frame{Kind: "end", ID: f.ID})
+}
+func (d *Docker) Execute(ctx context.Context, p core.Process, output io.Writer) error {
+	if !core.ValidID.MatchString(d.Instance) || !filepath.IsAbs(p.Dir) || strings.Contains(p.Dir, ",") {
+		return core.ErrSandbox
+	}
+	if err := core.Inspect(p.Dir, nil, false); err != nil {
+		return err
+	}
+	run, cancel := context.WithCancel(ctx)
+	defer cancel()
+	name := "acogb-job-" + core.ID()
+	args := SandboxArgs(p.Dir, name, "acogb.job="+d.Instance)
+	cmd := exec.CommandContext(run, "docker", append(args, d.Image())...)
+	cmd.WaitDelay = 2 * time.Second
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return core.ErrSandbox
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return core.ErrSandbox
+	}
+	if err = cmd.Start(); err != nil {
+		return core.ErrSandbox
+	}
+	waited := false
+	var workers sync.WaitGroup
+	defer func() {
+		cancel()
+		stdin.Close()
+		if !waited {
+			_ = cmd.Wait()
+		}
+		workers.Wait()
+		if cmd.ProcessState == nil || !cmd.ProcessState.Success() {
+			stop, end := context.WithTimeout(context.Background(), 8*time.Second)
+			defer end()
+			_ = exec.CommandContext(stop, "docker", "rm", "-f", name).Run()
+		}
+	}()
+	w := &writer{encoder: json.NewEncoder(stdin)}
+	if err = w.encoder.Encode(map[string]any{"program": p.Program, "args": p.Args, "input": p.Input, "provider": p.Provider, "readOnly": p.ReadOnly}); err != nil {
+		return core.ErrSandbox
+	}
+	scratch, err := os.MkdirTemp(filepath.Dir(p.Dir), "incoming-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(scratch)
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 64<<10), 36<<20)
+	done := false
+	total, files, printed, calls := 0, 0, 0, 0
+	fail := make(chan error, 1)
+	permits := make(chan struct{}, 4)
+	for scanner.Scan() {
+		var f frame
+		if done || json.Unmarshal(scanner.Bytes(), &f) != nil {
+			return core.ErrSandbox
+		}
+		switch f.Kind {
+		case "request":
+			calls++
+			if p.Provider == "" || calls > 120 {
+				return core.ErrDenied
+			}
+			select {
+			case permits <- struct{}{}:
+			default:
+				return core.ErrDenied
+			}
+			workers.Go(func() {
+				defer func() { <-permits }()
+				if e := d.forward(run, p.Provider, f, w); e != nil {
+					select {
+					case fail <- e:
+					default:
+					}
+					cancel()
+				}
+			})
+		case "stdout":
+			printed += len(f.Data)
+			if printed > 12<<20 {
+				return core.ErrAgent
+			}
+			if _, err = output.Write(f.Data); err != nil {
+				return err
+			}
+		case "file":
+			total += len(f.Data)
+			files++
+			if p.ReadOnly || !core.SafeFile(f.Name) || len(f.Data) > core.MaxAsset || total > core.MaxTree || files > core.MaxAssets+2000 {
+				return core.ErrBuild
+			}
+			dest := filepath.Join(scratch, filepath.FromSlash(f.Name))
+			if os.MkdirAll(filepath.Dir(dest), 0700) != nil {
+				return core.ErrBuild
+			}
+			file, e := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+			if e != nil {
+				return core.ErrBuild
+			}
+			_, e = file.Write(f.Data)
+			closeErr := file.Close()
+			if e != nil || closeErr != nil {
+				return core.ErrBuild
+			}
+		case "exit":
+			if f.Code != 0 {
+				if p.Provider != "" {
+					return core.ErrAgent
+				}
+				return core.ErrBuild
+			}
+			done = true
+		default:
+			return core.ErrSandbox
+		}
+	}
+	err = cmd.Wait()
+	waited = true
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	select {
+	case e := <-fail:
+		return e
+	default:
+	}
+	if !done || err != nil || scanner.Err() != nil {
+		return core.ErrSandbox
+	}
+	if !p.ReadOnly {
+		if err = core.Inspect(scratch, []string{d.Keys["codex"], d.Keys["claude"]}, false); err != nil {
+			return err
+		}
+		// Both trees are private throwaway checkouts. Published source is immutable.
+		if os.RemoveAll(p.Dir) != nil || os.Rename(scratch, p.Dir) != nil {
+			return core.ErrBuild
+		}
+	}
+	return nil
+}

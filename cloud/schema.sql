@@ -1,0 +1,16 @@
+CREATE TABLE IF NOT EXISTS current_state (
+ id INTEGER PRIMARY KEY CHECK(id=1),
+ seen INTEGER NOT NULL,
+ snapshot TEXT NOT NULL,
+ access TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS alerts (
+ target TEXT PRIMARY KEY,
+ notified INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS commands (
+ id TEXT PRIMARY KEY,
+ value TEXT NOT NULL,
+ expires INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS command_expiration ON commands(expires);

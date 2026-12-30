@@ -1,0 +1,137 @@
+import { account, begin, callback, cookie, equal, member, read } from './auth.ts';
+import { allowedCommand } from './policy.ts';
+import type { Access, Bots, Login, Snapshot, State, User } from './policy.ts';
+
+const respond = (data: unknown, status = 200) =>
+  Response.json(data, {
+    status,
+    headers: {
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
+const fail = (status: number, error: string) => respond({ error }, status);
+async function parse<T>(req: Request, max: number): Promise<T> {
+  if (!req.body || !req.headers.get('content-type')?.startsWith('application/json'))
+    throw Error('body');
+  const stream = req.body.getReader();
+  const decoder = new TextDecoder();
+  let body = '',
+    length = 0;
+  for (;;) {
+    const { value, done } = await stream.read();
+    if (done) break;
+    if ((length += value.byteLength) > max) {
+      await stream.cancel();
+      throw Error('limit');
+    }
+    body += decoder.decode(value, { stream: true });
+  }
+  return JSON.parse(body + decoder.decode());
+}
+async function sync(req: Request, env: Env, now: number) {
+  if (
+    !env.SYNC_TOKEN ||
+    !(await equal(req.headers.get('authorization') || '', 'Bearer ' + env.SYNC_TOKEN))
+  )
+    return fail(401, 'auth');
+  const data = await parse<{ snapshot: Snapshot; access: Access; ack: string[] }>(req, 1500000);
+  if (
+    !Array.isArray(data.snapshot?.rooms) ||
+    !Array.isArray(data.access?.rooms) ||
+    !Array.isArray(data.ack) ||
+    data.ack.length > 50
+  )
+    return fail(400, 'invalid');
+  const db = env.DB;
+  const statements = [
+    db
+      .prepare('INSERT OR REPLACE INTO current_state (id,seen,snapshot,access) VALUES (1,?,?,?)')
+      .bind(now, JSON.stringify(data.snapshot), JSON.stringify(data.access)),
+    db.prepare('DELETE FROM commands WHERE expires<=?').bind(now),
+  ];
+  if (data.ack.length)
+    statements.push(
+      db
+        .prepare('DELETE FROM commands WHERE id IN (' + data.ack.map(() => '?').join(',') + ')')
+        .bind(...data.ack),
+    );
+  await db.batch(statements);
+  const commands = await db
+    .prepare('SELECT value FROM commands WHERE expires>? ORDER BY rowid LIMIT 50')
+    .bind(now)
+    .all<{ value: string }>();
+  return respond({ actions: commands.results.map((row) => JSON.parse(row.value)) });
+}
+async function handle(req: Request, env: Env) {
+  const url = new URL(req.url);
+  const path = url.pathname;
+  if (!path.startsWith('/api/')) return env.ASSETS.fetch(req);
+  const now = Math.floor(Date.now() / 1000);
+  if (path === '/api/sync' && req.method === 'POST') return sync(req, env, now);
+  if (req.method !== 'GET' && (req.method !== 'POST' || req.headers.get('origin') !== url.origin))
+    return fail(403, 'denied');
+  const match = path.match(/^\/api\/(login|callback)\/(discord|telegram)$/);
+  if (match && req.method === 'GET') {
+    const platform = match[2] === 'telegram' ? 'telegram' : 'discord';
+    return match[1] === 'login' ? begin(env, url, platform) : callback(req, env, url, platform);
+  }
+  const login = JSON.parse(env.LOGIN) as Login;
+  const platforms = Object.entries(login)
+    .filter(([, v]) => v.client && v.secret)
+    .map(([k]) => k);
+  if (path === '/api/mode') return respond({ local: false, platforms });
+  if (path === '/api/logout' && req.method === 'POST') {
+    const res = respond({ ok: true });
+    res.headers.set('Set-Cookie', await cookie(env, 'session', {}, 0));
+    return res;
+  }
+  const user = await read<User>(req, env, 'session');
+  if (!user) return fail(401, 'auth');
+  const state = await env.DB.prepare(
+    'SELECT snapshot,access,seen FROM current_state WHERE id=1',
+  ).first<State>();
+  if (!state) return fail(503, 'unavailable');
+  const access = JSON.parse(state.access) as Access;
+  const snapshot = JSON.parse(state.snapshot) as Snapshot;
+  const bots = JSON.parse(env.BOT_KEYS) as Bots;
+  const id = await account(user, env.ACCOUNT_KEY);
+  const visible = [];
+  for (const room of access.rooms) {
+    const info = snapshot.rooms.find((r) => r.id === room.id);
+    if (!info || !(await member(user, room, bots))) continue;
+    const role = access.admins?.includes(id) ? 3 : room.owners?.includes(id) ? 2 : 0;
+    visible.push({ ...info, role });
+  }
+  if (!visible.length) return fail(403, 'denied');
+  if (req.method === 'GET' && path === '/api/state')
+    return respond({
+      rooms: visible,
+      health: snapshot.health,
+      seen: state.seen,
+      online: now - state.seen < 90,
+    });
+  if (req.method === 'POST' && path === '/api/action') {
+    if (now - state.seen >= 90) return fail(503, 'offline');
+    const action = await parse<Record<string, unknown>>(req, 20000);
+    const room = visible.find((r) => r.id === action.room);
+    if (!room || room.role < 2) return fail(403, 'denied');
+    if (!allowedCommand(action, room)) return fail(400, 'invalid');
+    const id = crypto.randomUUID();
+    await env.DB.prepare('INSERT INTO commands(id,value,expires) VALUES(?,?,?)')
+      .bind(id, JSON.stringify({ ...action, id }), now + 300)
+      .run();
+    return respond({ queued: true }, 202);
+  }
+  return fail(404, 'unknown');
+}
+export default {
+  async fetch(req: Request, env: Env) {
+    try {
+      return await handle(req, env);
+    } catch {
+      return fail(400, 'invalid');
+    }
+  },
+} satisfies ExportedHandler<Env>;

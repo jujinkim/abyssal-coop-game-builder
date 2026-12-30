@@ -1,0 +1,37 @@
+{
+  "name": "acogb",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite web --host 127.0.0.1",
+    "build": "vite build web && node scripts/bundle.mjs",
+    "types": "wrangler types --config cloud/wrangler.jsonc cloud/dashboard-env.d.ts && wrangler types --config cloud/monitor.jsonc cloud/monitor-env.d.ts --env-interface MonitorEnv --include-runtime false",
+    "check": "npm run types && svelte-check --tsconfig ./web/tsconfig.json && tsc -p cloud && npm run test:cloud",
+    "test:cloud": "node --test --experimental-strip-types cloud/*.test.mts",
+    "dry-run": "wrangler deploy --dry-run --config cloud/wrangler.jsonc && wrangler deploy --dry-run --config cloud/monitor.jsonc",
+    "format": "prettier --write 'web/src/**/*.{svelte,ts,css}' 'cloud/*.{ts,mts}' '!cloud/*-env.d.ts' 'scripts/*.mjs' package.json 'web/vite.config.ts' 'cloud/*.jsonc' 'internal/agent/runtime/*.mjs' 'internal/ship/worker.mjs'",
+    "build:go": "npm run build && go build -trimpath -o bin/acogb ./cmd/acogb",
+    "test:ui": "node scripts/browser.mjs",
+    "release": "npm run build && python3 scripts/package.py"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "@lucide/svelte": "0.544.0",
+    "@playwright/test": "1.66.1",
+    "@sveltejs/vite-plugin-svelte": "7.4.0",
+    "@types/node": "22.20.8",
+    "esbuild": "0.28.2",
+    "jose": "6.3.1",
+    "miniflare": "5.20261217.1",
+    "prettier": "3.10.3",
+    "prettier-plugin-svelte": "4.2.0",
+    "svelte": "5.63.1",
+    "svelte-check": "4.8.2",
+    "typescript": "5.9.3",
+    "vite": "8.4.6",
+    "wrangler": "4.177.0"
+  },
+  "dependencies": {
+    "pretendard": "1.3.9"
+  }
+}
