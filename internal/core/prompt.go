@@ -54,10 +54,11 @@ func safeResult(r Result, deny []string) (Result, error) {
 		return Result{}, ErrAgent
 	}
 	if r.Question != nil {
-		if !r.Question.Valid() {
+		q := r.Question.clean()
+		if !q.Valid() {
 			return Result{}, ErrAgent
 		}
-		return Result{Question: r.Question, Tokens: r.Tokens}, nil
+		return Result{Question: &q, Tokens: r.Tokens}, nil
 	}
 	r.Summary = Clean(r.Summary, 1800)
 	if r.Summary == "" || len(r.Decisions) > 64 {

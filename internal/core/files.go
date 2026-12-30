@@ -16,7 +16,7 @@ const (
 	MaxTree   = 192 << 20
 )
 
-var embeddedSecret = regexp.MustCompile(`(?i)(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|sk-(?:proj-|ant-)?[a-z0-9_-]{18,}|github_pat_[a-z0-9_]{20,}|gh[pousr]_[a-z0-9]{20,}|(?:\d{7,12}:[a-z0-9_-]{30,})|(?:discord(?:app)?\.com/(?:channels|api/webhooks)/|t\.me/)|<@!?\d{5,}>|\b[\w-]{22,}\.[\w-]{6}\.[\w-]{24,})`)
+var embeddedSecret = regexp.MustCompile(`(?i)(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|` + keyStart + `sk-(?:proj-|ant-)?[a-z0-9_-]{18,}|github_pat_[a-z0-9_]{20,}|gh[pousr]_[a-z0-9]{20,}|(?:\d{7,12}:[a-z0-9_-]{30,})|(?:discord(?:app)?\.com/(?:channels|api/webhooks)/|t\.me/)|<@!?\d{5,}>|\b[\w-]{22,}\.[\w-]{6}\.[\w-]{24,})`)
 
 func SafeFile(name string) bool {
 	if !fs.ValidPath(name) || !filepath.IsLocal(filepath.FromSlash(name)) || strings.ContainsAny(name, ":\\") || len(name) > 512 || strings.IndexFunc(name, unicode.IsControl) != -1 {

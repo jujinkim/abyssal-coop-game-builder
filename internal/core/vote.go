@@ -6,11 +6,24 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 )
 
 const VoteLimit = 180 * time.Second
 
+// clean filters and shortens model text for a poll. Filtering normalizes some
+// characters, so the second pass yields the stable form that Valid requires.
+func (q Question) clean() Question {
+	plain := func(s string, n int) string { return strings.TrimSpace(Clean(Clean(s, n), n)) }
+	q.Prompt = plain(q.Prompt, 200)
+	q.Options = slices.Clone(q.Options)
+	for i, o := range q.Options {
+		q.Options[i] = plain(o, 80)
+	}
+	return q
+}
 func (q Question) Valid() bool {
 	if q.Prompt == "" || q.Prompt != Clean(q.Prompt, 200) || len(q.Options) < 2 || len(q.Options) > 5 || q.Recommend < 0 || q.Recommend >= len(q.Options) {
 		return false

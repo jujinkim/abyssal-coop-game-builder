@@ -142,7 +142,17 @@ func Visual(data []byte) (string, error) {
 	return fmt.Sprintf("%s artwork, palette %s, light %d%%", shape, strings.Join(colors, ", "), light*100/total/255), nil
 }
 
-var private = regexp.MustCompile(`(?i)(?:https?://|www\.|discord\.gg/|t\.me/)\S+|<[@#:!&][^>\n]+>|[\pL\pN._%+-]*@[\pL\pN._+-]+|(?:api[_ -]?key|access[_ -]?token|password|secret|token|bearer|비밀번호|토큰)\s*[:=]?\s*["']?[^\s"',;]{4,}|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[a-z0-9_-]{6,}|\b[\w-]{20,}\.[\w-]{5,}\.[\w-]{15,}|\b[\w-]{32,}\b|\d{6,}:[a-zA-Z0-9_-]{15,}|(?:\+?\d[ ().-]*){7,}\d|\b(?:\d{1,3}\.){3}\d{1,3}\b|(?:my name is |제 이름은 |내 이름은 )[^\s,]+`)
+const (
+	credential = `(?:api[_ -]?key|access[_ -]?token|password|secret|token|bearer|비밀번호|토큰)`
+	// Key prefixes also occur inside words, as in "task-" or "disk-". Checked
+	// text may be JSON, where an escape such as \n directly precedes the key.
+	keyStart = `(?:\b|_|\\[nrt]|\\u[0-9a-f]{4})`
+)
+
+// Words such as "secret" and "token" are ordinary game vocabulary. Without a
+// separator, only a following value that mixes letters and digits is removed.
+var spoken = regexp.MustCompile(`(?i)(?:` + credential + `(?:는|은|이|가)?\s+(?:is\s+)?)+["']?[!-~]{6,}`)
+var private = regexp.MustCompile(`(?i)(?:https?://|www\.|discord\.gg/|t\.me/)\S+|<[@#:!&][^>\n]+>|[\pL\pN._%+-]*@[\pL\pN._+-]+|` + credential + `["']?\s*[:=]\s*["']?[^\s"',;]{4,}|` + keyStart + `(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[a-z0-9_-]{6,}|\b[\w-]{20,}\.[\w-]{5,}\.[\w-]{15,}|\b[\w-]{32,}\b|\d{6,}:[a-zA-Z0-9_-]{15,}|(?:\+?\d[ ().-]*){7,}\d|\b(?:\d{1,3}\.){3}\d{1,3}\b|(?:my name is |제 이름은 |내 이름은 )[^\s,]+`)
 
 func Clean(s string, n int, names ...string) string {
 	s = norm.NFKC.String(strings.ToValidUTF8(s, ""))
@@ -153,6 +163,14 @@ func Clean(s string, n int, names ...string) string {
 		return r
 	}, s)
 	s = private.ReplaceAllString(s, "…")
+	s = spoken.ReplaceAllStringFunc(s, func(match string) string {
+		words := strings.Fields(match)
+		value := strings.ToLower(words[len(words)-1])
+		if strings.ContainsAny(value, "0123456789") && strings.ContainsAny(value, "abcdefghijklmnopqrstuvwxyz") {
+			return "…"
+		}
+		return match
+	})
 	for _, name := range names {
 		name = strings.TrimSpace(norm.NFKC.String(name))
 		if name != "" && len(name) <= 512 {
