@@ -4,13 +4,17 @@
 
 | 계약 | 구현과 책임 |
 | --- | --- |
-| `ChatProvider` | `internal/chat`의 Discord Gateway, Telegram Bot API. 입력 이벤트 변환, 권한 확인, 메시지와 투표 버튼 전송 |
+| `ChatProvider` | `internal/chat`의 Discord Gateway, Telegram Bot API, 외부 봇 HTTP API. 입력 이벤트 변환, 권한 확인, 메시지와 투표 버튼 전송 |
 | `CommandRegistry` | `internal/chat/commands.go`의 Registry. 권한별 실행과 한국어·영어 도움말 |
 | `AgentProvider`, `AgentHook` | `internal/agent/adapters.go`. CLI 상태, 모델별 인자 구성, 결과와 진행·오류·사용량 이벤트 |
 | `IsolationProvider` | `internal/agent/docker.go`. 일회용 컨테이너, 소스 사본, 자원 한도와 취소 |
 | `SourceProvider` | `internal/ship/git.go`. 게임별 bare Git, 임시 체크아웃, 후보 저장, 성공 브랜치 전환, ZIP과 백업 |
 | `DeploymentProvider` | `internal/ship/workers.go`, `tunnel.go`. 사전 검사, 배포와 상태 검증, 실패 시 복원 |
 | `HealthProvider` | `internal/app/runtime.go`. 호스트, 에이전트, 연결과 배포 상태 |
+
+## 외부 봇 · HTTP v1
+
+다른 언어로 작성된 봇도 Go 코드를 수정하지 않고 연결할 수 있습니다. [외부 봇 규격](bridge.md)과 [Node.js 예제](../examples/bridge.mjs)를 참고하세요. 채팅방 하나마다 별도 연결 파일을 사용해 `POST /v1/events`로 대화와 버튼을 전달하고 `POST /v1/poll`로 발송할 공지와 투표를 받습니다. 어댑터는 플랫폼의 발신자를 검증하고 채팅방을 구분해야 합니다.
 
 ## 프로세스형 에이전트 · JSON Lines v1
 

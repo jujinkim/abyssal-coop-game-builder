@@ -21,10 +21,12 @@
   import Sea from './Sea.svelte';
   import Manage from './Manage.svelte';
   import WaitingRoom from './WaitingRoom.svelte';
+  import DockerAlert from './DockerAlert.svelte';
   const snapshot = $derived(ui.state!);
   const room = $derived(snapshot.rooms.find((r) => r.id === ui.selectedRoom));
   const game = $derived(room?.projects.find((p) => p.id === ui.selectedProject));
   const health = $derived(snapshot.health);
+  const dockerBlocked = $derived(!!health.docker && health.docker !== 'ok');
   const owner = $derived((room?.role ?? 0) >= 2);
   const active = $derived(
     game?.jobs.find((j) => j.state === 'running') ?? game?.jobs.find((j) => j.state === 'queued'),
@@ -133,6 +135,7 @@
         {tr('서버가 응답하지 않거나 중지되어 있습니다.', 'Server stopped or unavailable.')}
         {date(snapshot.seen)}
       </p>{/if}
+    <DockerAlert status={health.docker} />
     {#if room.waiting}
       {#key room.id}
         <WaitingRoom room={room.id} waiting={room.waiting} {owner} />
@@ -206,13 +209,15 @@
           <div class="section">
             <h3><CodeXml size={18} />{tr('개발 상태', 'Development')}</h3>
             <p>
-              {active
-                ? active.stage === 'deploy'
-                  ? tr('배포 중', 'Deploying')
-                  : label(active.stage || active.state)
-                : game.paused
-                  ? tr('중지됨', 'Paused')
-                  : tr('아이디어 수집 중', 'Collecting ideas')}
+              {active?.state === 'queued' && dockerBlocked
+                ? label('runner-wait')
+                : active
+                  ? active.stage === 'deploy'
+                    ? tr('배포 중', 'Deploying')
+                    : label(active.stage || active.state)
+                  : game.paused
+                    ? tr('중지됨', 'Paused')
+                    : tr('아이디어 수집 중', 'Collecting ideas')}
             </p>
             {#if !game.live && !active}<p>
                 {tr('참여 후 채팅에', 'After joining, add')} <code>[{game.name}]</code>
@@ -251,7 +256,11 @@
                     {job.ended || job.started ? date(job.ended || job.started) : ''}
                   </span>
                 </div>
-                <p>{job.result.summary || label(job.code ?? job.state)}</p>
+                <p>
+                  {job.state === 'queued' && dockerBlocked
+                    ? label('runner-wait')
+                    : job.result.summary || label(job.code ?? job.state)}
+                </p>
                 {#each job.result.decisions ?? [] as d}
                   <div class="decision">
                     <span class={{ muted: d.kind === 'discarded' }}>{label(d.kind)}</span>
@@ -289,7 +298,7 @@
                 : health.ram + '%'}
             </b>
           </div>
-          {#each [['AI', health.agent], [tr('배포', 'Hosting'), health.deployment], [tr('채팅', 'Chat'), health.chat]] as [name, value]}
+          {#each [['Docker', health.docker], ['AI', dockerBlocked ? 'runner-wait' : health.agent], [tr('배포', 'Hosting'), health.deployment], [tr('채팅', 'Chat'), health.chat]] as [name, value]}
             <div class="between">
               <span>{name}</span><span class={{ good: value === 'ok' }}>{label(value)}</span>
             </div>

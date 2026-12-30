@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -17,6 +18,80 @@ import (
 
 	"github.com/jujinkim/abyssal-coop-game-builder/internal/core"
 )
+
+func TestDockerStatus(t *testing.T) {
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	d := &Docker{Instance: "test-" + core.ID()}
+	if got := d.Status(t.Context()); got != core.DockerMissing || d.Check(t.Context()) != core.ErrSandbox {
+		t.Fatalf("missing CLI: %s", got)
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("remaining cases use a POSIX shell fixture")
+	}
+	fixture := `#!/bin/sh
+case "$1" in
+  image)
+    case "$FAULT" in
+      ok) echo linux; exit 0 ;;
+      timeout) exec /bin/sleep 2 ;;
+      missing) echo 'Error response from daemon: No such image: private-fixture' >&2 ;;
+      denied) echo 'permission denied while accessing /private-fixture/docker.sock' >&2 ;;
+      *) echo 'private-fixture' >&2 ;;
+    esac ;;
+  info)
+    case "$FAULT" in
+      windows) echo windows; exit 0 ;;
+      offline) echo 'Cannot connect to the Docker daemon' >&2 ;;
+      win-denied) echo 'Access is denied.' >&2 ;;
+      *) echo linux; exit 0 ;;
+    esac ;;
+  *) echo "unexpected action" > "$PATH/unexpected" ;;
+esac
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(fixture), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		mode, image string
+		want        core.DockerStatus
+	}{
+		{"ok", "", core.DockerReady},
+		{"missing", "", core.RunnerMissing},
+		{"missing", "private-fixture:v1", core.CustomRunnerMissing},
+		{"offline", "", core.DockerOffline},
+		{"denied", "", core.DockerDenied},
+		{"win-denied", "", core.DockerDenied},
+		{"windows", "", core.DockerPlatform},
+		{"timeout", "", core.DockerTimeout},
+		{"unknown", "", core.DockerError},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			t.Setenv("FAULT", tc.mode)
+			d.CustomImage = tc.image
+			ctx := t.Context()
+			if tc.mode == "timeout" {
+				var stop context.CancelFunc
+				ctx, stop = context.WithTimeout(ctx, 100*time.Millisecond)
+				defer stop()
+			}
+			got := d.Status(ctx)
+			if got != tc.want {
+				t.Fatalf("got %s, want %s", got, tc.want)
+			}
+			for _, lang := range []string{"ko", "en"} {
+				msg := got.Alert(lang)
+				if strings.Contains(msg, "private-fixture") || (msg != "") != (tc.want != core.DockerReady) {
+					t.Fatal("wrong diagnostic or command output leaked")
+				}
+			}
+		})
+	}
+	if _, err := os.Stat(filepath.Join(bin, "unexpected")); !os.IsNotExist(err) {
+		t.Fatal("probe invoked a command other than image or info")
+	}
+}
 
 func dockerFixture(t *testing.T) (*Docker, string) {
 	t.Helper()

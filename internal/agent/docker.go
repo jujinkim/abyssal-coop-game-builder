@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -79,13 +80,67 @@ func (d *Docker) Prepare(ctx context.Context, root string) error {
 	return d.Check(ctx)
 }
 func (d *Docker) Check(ctx context.Context) error {
-	if !core.ValidID.MatchString(d.Instance) {
-		return core.ErrSandbox
-	}
-	if exec.CommandContext(ctx, "docker", "image", "inspect", d.Image()).Run() != nil {
+	if d.Status(ctx) != core.DockerReady {
 		return core.ErrSandbox
 	}
 	return nil
+}
+
+// Status checks the local image first so a healthy host needs just one
+// command. Never pull an image or return Docker's output to callers.
+func (d *Docker) Status(ctx context.Context) core.DockerStatus {
+	if !core.ValidID.MatchString(d.Instance) {
+		return core.DockerError
+	}
+	path, err := exec.LookPath("docker")
+	if err != nil {
+		return core.DockerMissing
+	}
+	probe, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	run := func(args ...string) (string, string) {
+		cmd := exec.CommandContext(probe, path, args...)
+		cmd.WaitDelay = time.Second
+		out, err := cmd.Output()
+		if err == nil {
+			return strings.TrimSpace(string(out)), ""
+		}
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			// Output retains only a bounded prefix and suffix of stderr.
+			return "", strings.ToLower(string(exit.Stderr))
+		}
+		return "", ""
+	}
+	platform, issue := run("image", "inspect", "--format", "{{.Os}}", d.Image())
+	if platform == "linux" {
+		return core.DockerReady
+	}
+	if platform != "" {
+		return core.DockerPlatform
+	}
+	engine, info := run("info", "--format", "{{.OSType}}")
+	if probe.Err() != nil {
+		return core.DockerTimeout
+	}
+	for _, msg := range []string{issue, info} {
+		if strings.Contains(msg, "permission denied") || strings.Contains(msg, "access is denied") || strings.Contains(msg, "access denied") || strings.Contains(msg, "operation not permitted") {
+			return core.DockerDenied
+		}
+	}
+	if engine == "" {
+		return core.DockerOffline
+	}
+	if engine != "linux" {
+		return core.DockerPlatform
+	}
+	if !strings.Contains(issue, "no such image") && !strings.Contains(issue, "no such object") && !strings.Contains(issue, "not found") {
+		return core.DockerError
+	}
+	if d.CustomImage != "" {
+		return core.CustomRunnerMissing
+	}
+	return core.RunnerMissing
 }
 func (d *Docker) Cleanup(ctx context.Context) error {
 	if !core.ValidID.MatchString(d.Instance) {
@@ -105,7 +160,8 @@ func SandboxArgs(dir, name, label string) []string {
 	if uid <= 0 || gid <= 0 {
 		uid, gid = 1000, 1000
 	}
-	return []string{"run", "--rm", "-i", "--init", "--name", name, "--label", label,
+	// If an image disappears after the probe, wait for local preparation.
+	return []string{"run", "--pull=never", "--rm", "-i", "--init", "--name", name, "--label", label,
 		"--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
 		"--pids-limit=160", "--cpus=2", "--memory=1536m", "--memory-swap=1536m",
 		"--ulimit", "nofile=1024:1024", "--ulimit", "fsize=268435456:268435456",

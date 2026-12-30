@@ -128,6 +128,11 @@ func (t *Local) get(r *http.Request) (any, error) {
 		return a.configView(), nil
 	case "/api/pair":
 		return a.Pair(), nil
+	case "/api/bridge":
+		return a.BridgeInfo()
+	case "/api/docker":
+		c := a.Config()
+		return map[string]any{"status": a.Docker(c).Status(ctx), "language": c.Language}, nil
 	case "/api/environment":
 		env := a.Environment(ctx)
 		env["autostart"] = Service(ctx, a.Root, "status") == nil
@@ -144,10 +149,22 @@ func (t *Local) post(r *http.Request) (any, error) {
 	ctx, end := context.WithTimeout(r.Context(), 12*time.Minute)
 	defer end()
 	c := a.Config()
-	if c.Pending != nil && r.URL.Path != "/api/shutdown" && r.URL.Path != "/api/handoff/cancel" && r.URL.Path != "/api/service" {
+	if c.Pending != nil && r.URL.Path != "/api/shutdown" && r.URL.Path != "/api/handoff/cancel" && r.URL.Path != "/api/service" && r.URL.Path != "/api/prepare" && r.URL.Path != "/api/check" {
 		return nil, core.ErrDenied
 	}
 	switch r.URL.Path {
+	case "/api/bridge/key":
+		var v BridgeKeyRequest
+		if decode(r, &v) != nil {
+			return nil, core.ErrInvalid
+		}
+		return a.issueBridgeKey(v)
+	case "/api/bridge/unlink":
+		var v struct{ Room, Channel string }
+		if decode(r, &v) != nil {
+			return nil, core.ErrInvalid
+		}
+		return nil, a.unlinkBridge(v.Room, v.Channel)
 	case "/api/handoff":
 		var v SetupRequest
 		if decode(r, &v) != nil {
@@ -170,6 +187,7 @@ func (t *Local) post(r *http.Request) (any, error) {
 		}
 		return a.configView(), nil
 	case "/api/prepare":
+		defer a.requestCheck()
 		return nil, a.Docker(c).Prepare(ctx, a.Scratch)
 	case "/api/agent":
 		var in struct {
@@ -237,6 +255,9 @@ func (t *Local) post(r *http.Request) (any, error) {
 		if err := a.Store.Apply(core.Admin, cmd, time.Now()); err != nil {
 			return nil, err
 		}
+		if cmd.Kind == "start-game" {
+			a.requestCheck()
+		}
 		a.syncSoon()
 		return nil, nil
 	case "/api/accounts":
@@ -247,7 +268,7 @@ func (t *Local) post(r *http.Request) (any, error) {
 		url, err := a.Provision(ctx)
 		return map[string]string{"url": url}, err
 	case "/api/check":
-		return a.Health(ctx), nil
+		return a.checkHealth(ctx, true), nil
 	case "/api/enable":
 		var in struct {
 			Enabled     bool   `json:"enabled"`

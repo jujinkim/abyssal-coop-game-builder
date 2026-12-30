@@ -39,7 +39,7 @@ func HasSecret(data []byte, deny []string) bool {
 			return true
 		}
 	}
-	return embeddedSecret.Match(data)
+	return embeddedSecret.Match(data) || bytes.Contains(data, []byte("acogb_bridge_"))
 }
 
 // Inspect validates every file before a sandbox mount, Git write or upload.

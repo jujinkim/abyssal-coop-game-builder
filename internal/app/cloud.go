@@ -41,6 +41,7 @@ func (a *App) cloudBody(c Config, ack []string) ([]byte, error) {
 		// membership, authorize the paired admin and render the first form.
 		a.mu.RLock()
 		issue := a.handoffError
+		docker := a.health.Docker
 		a.mu.RUnlock()
 		name := "Discord"
 		if h.Link.Platform == core.Telegram {
@@ -49,7 +50,7 @@ func (a *App) cloudBody(c Config, ack []string) ([]byte, error) {
 		preview := core.RoomStatus{Room: core.Room{ID: h.Room, Language: c.Language, Name: name}, Projects: []core.Status{}}
 		route := accessRoom{ID: h.Room, Language: c.Language, Links: []core.Link{h.Link}}
 		return json.Marshal(map[string]any{
-			"snapshot": map[string]any{"rooms": []core.RoomStatus{preview}, "health": core.Health{}},
+			"snapshot": map[string]any{"rooms": []core.RoomStatus{preview}, "health": core.Health{Docker: docker}},
 			"access":   map[string]any{"rooms": []accessRoom{route}, "admins": []string{h.Actor}, "setupRoom": h.Room, "setupError": issue},
 			"ack":      ack,
 		})
@@ -59,10 +60,17 @@ func (a *App) cloudBody(c Config, ack []string) ([]byte, error) {
 		return nil, err
 	}
 	routes := []accessRoom{}
-	for i, rs := range snapshots {
+	shared := []core.RoomStatus{}
+	for _, rs := range snapshots {
 		r, err := a.Store.Room(rs.ID)
 		if err != nil {
 			return nil, err
+		}
+		// Custom bot credentials never confer dashboard access. The cloud
+		// monitor can only deliver to the two native, verified providers.
+		r.Links = slices.DeleteFunc(r.Links, func(l core.Link) bool { return l.Platform != core.Discord && l.Platform != core.Telegram })
+		if len(r.Links) == 0 {
+			continue
 		}
 		interval := 120
 		for _, p := range rs.Projects {
@@ -72,13 +80,15 @@ func (a *App) cloudBody(c Config, ack []string) ([]byte, error) {
 			interval = 20
 		}
 		routes = append(routes, accessRoom{r.ID, r.Language, r.Owners, r.Links, interval})
-		snapshots[i].Role = core.Viewer
+		rs.Role = core.Viewer
 		if rs.Waiting != nil {
 			a.mu.RLock()
 			rs.Waiting.Error = a.startErrors[rs.ID]
 			a.mu.RUnlock()
 		}
+		shared = append(shared, rs)
 	}
+	snapshots = shared
 	a.mu.RLock()
 	health := a.health
 	a.mu.RUnlock()

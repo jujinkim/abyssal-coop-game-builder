@@ -22,7 +22,7 @@ import (
 type Store struct {
 	db         *sql.DB
 	Vault      *Vault
-	rooms      sync.Map // room ID -> *sync.RWMutex
+	rooms      sync.Map // room ID -> *roomGuards
 	protected  atomic.Pointer[[]string]
 	receiveSeq atomic.Int64
 	Wake       chan struct{}
@@ -30,9 +30,18 @@ type Store struct {
 
 // Serialize only the room being promoted. A slow remote rollout must not
 // prevent consent withdrawal, pause or rule edits in any other room.
+type roomGuards struct {
+	bridge  sync.RWMutex // invalidate channel credentials between requests
+	publish sync.RWMutex
+}
+
+func (s *Store) guards(room string) *roomGuards {
+	lock, _ := s.rooms.LoadOrStore(room, new(roomGuards))
+	return lock.(*roomGuards)
+}
+
 func (s *Store) publication(room string) *sync.RWMutex {
-	lock, _ := s.rooms.LoadOrStore(room, new(sync.RWMutex))
-	return lock.(*sync.RWMutex)
+	return &s.guards(room).publish
 }
 
 // Protect also covers mutations coming in via chat and the remote mailbox.
@@ -94,6 +103,14 @@ const schema = `
 CREATE TABLE IF NOT EXISTS private(k TEXT PRIMARY KEY,v BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, config BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS links(id TEXT PRIMARY KEY,room TEXT NOT NULL REFERENCES rooms);
+CREATE TABLE IF NOT EXISTS bridge_channels(
+ route TEXT PRIMARY KEY,room TEXT NOT NULL REFERENCES rooms,credential TEXT UNIQUE NOT NULL,
+ last_poll INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS bridge_outbox(
+ seq INTEGER PRIMARY KEY AUTOINCREMENT,route TEXT NOT NULL REFERENCES bridge_channels(route) ON DELETE CASCADE,
+ id TEXT UNIQUE NOT NULL,payload BLOB NOT NULL,expires INTEGER NOT NULL,poll TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS bridge_pending ON bridge_outbox(route,seq);
+CREATE INDEX IF NOT EXISTS bridge_expiry ON bridge_outbox(expires);
 CREATE TABLE IF NOT EXISTS projects(
  id TEXT PRIMARY KEY,room TEXT NOT NULL REFERENCES rooms, name TEXT NOT NULL,
  config BLOB NOT NULL, next INTEGER NOT NULL, cycles INTEGER NOT NULL DEFAULT 0,
@@ -131,7 +148,7 @@ CREATE INDEX IF NOT EXISTS waiting_range ON waiting_messages(project,sent);
 CREATE TABLE IF NOT EXISTS polls(id TEXT PRIMARY KEY,job INTEGER NOT NULL REFERENCES jobs,project TEXT NOT NULL,room TEXT NOT NULL,question TEXT NOT NULL,until_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS votes(poll TEXT NOT NULL REFERENCES polls ON DELETE CASCADE,voter TEXT NOT NULL,choice INTEGER NOT NULL,PRIMARY KEY(poll,voter));
 CREATE TABLE IF NOT EXISTS actions(id TEXT PRIMARY KEY,applied INTEGER NOT NULL);
-PRAGMA user_version=2;
+PRAGMA user_version=3;
 `
 
 func encode(x any) []byte {
@@ -194,7 +211,15 @@ func (s *Store) getRoom(q queryer, id string) (Room, error) {
 	return r, err
 }
 func (s *Store) decodeRoom(id string, data []byte, r *Room) error {
-	return s.decode("room:"+id, data, r)
+	if err := s.decode("room:"+id, data, r); err != nil {
+		return err
+	}
+	for i, l := range r.Links {
+		if l.Platform == Bridge {
+			r.Links[i].bridgeRoom = id
+		}
+	}
+	return nil
 }
 func (s *Store) Room(id string) (Room, error) { return s.getRoom(s.db, id) }
 func (s *Store) Rooms() ([]Room, error) {
@@ -238,9 +263,11 @@ func (s *Store) SaveRoom(r Room) error {
 	if !r.Valid() || HasSecret(encode(r.Public()), s.secrets()) {
 		return ErrInvalid
 	}
-	lock := s.publication(r.ID)
-	lock.Lock()
-	defer lock.Unlock()
+	guards := s.guards(r.ID)
+	guards.bridge.Lock()
+	defer guards.bridge.Unlock()
+	guards.publish.Lock()
+	defer guards.publish.Unlock()
 	return s.tx(func(tx *sql.Tx) error { return s.saveRoom(tx, r) })
 }
 
@@ -264,6 +291,11 @@ func (s *Store) saveRoom(tx *sql.Tx, r Room) error {
 			}
 		}
 		if !kept {
+			if l.Platform == Bridge {
+				if _, err = tx.Exec("DELETE FROM bridge_channels WHERE route=? AND room=?", s.Vault.Hash("route", l.Key()), r.ID); err != nil {
+					return err
+				}
+			}
 			if err = s.forget(tx, r.ID, l, ""); err != nil {
 				return err
 			}
@@ -371,6 +403,10 @@ func (s *Store) saveProject(tx *sql.Tx, p Project, now time.Time) error {
 // Initialize writes the first linked room, its requested start mode and the
 // encrypted host settings together. A replay cannot replace them.
 func (s *Store) Initialize(r Room, p *Project, config any, now time.Time) error {
+	return s.initialize(r, p, config, now, "")
+}
+
+func (s *Store) initialize(r Room, p *Project, config any, now time.Time, bridgeToken string) error {
 	if !r.Valid() || r.Default != "" || len(r.Links) != 1 || HasSecret(encode(r.Public()), s.secrets()) ||
 		p != nil && (!p.Valid() || p.Room != r.ID || HasSecret(encode(p), s.secrets())) {
 		return ErrInvalid
@@ -385,6 +421,11 @@ func (s *Store) Initialize(r Room, p *Project, config any, now time.Time) error 
 		}
 		if err := s.saveRoom(tx, r); err != nil {
 			return err
+		}
+		if bridgeToken != "" {
+			if err := s.saveBridgeKey(tx, r.ID, r.Links[0], bridgeToken, false); err != nil {
+				return err
+			}
 		}
 		if p == nil {
 			return s.beginWaiting(tx, r.ID, config, now)

@@ -1,6 +1,11 @@
 export type Language = 'ko' | 'en';
 export type Platform = 'discord' | 'telegram';
-export type Link = { platform: Platform; channel: string; guild?: string; telegramApproved?: boolean };
+export type Link = {
+  platform: Platform | 'bridge';
+  channel: string;
+  guild?: string;
+  telegramApproved?: boolean;
+};
 export type Agent = { provider: string; model: string; effort: string; fallback: string };
 export type Settings = {
   language: Language;
@@ -14,6 +19,7 @@ export type Settings = {
   discordClient: string;
   telegramClient: string;
   runnerImage?: string;
+  bridgePort: number;
 };
 export type Config = {
   settings: Settings;
@@ -83,6 +89,7 @@ export type Job = {
 export type Health = {
   cpu: number | null;
   ram: number | null;
+  docker?: string;
   agent: string;
   chat: string;
   deployment: string;
@@ -103,6 +110,7 @@ export type Environment = {
   git: boolean;
   engine: boolean;
   docker: boolean;
+  dockerStatus?: string;
   wrangler: boolean;
   autostart: boolean;
   cloudflared: boolean;
@@ -220,10 +228,24 @@ export function label(code?: string) {
     unconfigured: ['설정 필요', 'Setup required'],
     offline: ['오프라인', 'Offline'],
     unavailable: ['연결을 확인하세요', 'Check connection'],
+    bridge: ['외부 봇 연결 대기', 'Waiting for external bot'],
     auth: ['인증을 확인하세요', 'Check credentials'],
     expired: ['시간 만료', 'Expired'],
     source: ['Git 저장 실패', 'Git failed'],
     sandbox: ['Docker 실행 환경을 확인하세요', 'Check Docker and runner image'],
+    'runner-wait': ['Docker 복구 대기', 'Waiting for Docker'],
+    'runner-prepare': [
+      '이미지 준비에 실패했습니다. Docker 연결, 인터넷 연결과 디스크 여유 공간을 확인하세요.',
+      'Runner preparation failed. Check Docker, internet access and free disk space.',
+    ],
+    'docker-missing': ['서버에서 Docker를 찾을 수 없습니다', 'Docker not found on the host'],
+    'docker-offline': ['Docker에 연결할 수 없습니다', 'Cannot connect to Docker'],
+    'docker-denied': ['Docker 접근이 거부됐습니다', 'Docker access denied'],
+    'docker-timeout': ['Docker 응답 시간을 초과했습니다', 'Docker timed out'],
+    'docker-platform': ['Linux 컨테이너가 필요합니다', 'Linux containers required'],
+    'docker-error': ['Docker 실행 환경을 확인할 수 없습니다', 'Cannot verify the Docker runner'],
+    'runner-missing': ['게임 개발용 Docker 이미지가 없습니다', 'Docker runner image missing'],
+    'custom-runner-missing': ['지정한 Docker 이미지가 없습니다', 'Custom Docker image missing'],
     deployment: ['배포', 'Deployment'],
     deploy: ['배포 실패', 'Deploy failed'],
     rollback: ['이전 배포 복구 실패', 'Rollback failed'],
@@ -303,6 +325,20 @@ export async function refresh() {
   }
   const data = await api<Status>('state');
   if (
+    ui.state?.health?.docker &&
+    ui.state.health.docker !== 'ok' &&
+    data.health?.docker === 'ok' &&
+    data.online &&
+    !data.setup &&
+    !ui.config?.handoff &&
+    !ui.busy
+  ) {
+    ui.notice = tr(
+      'Docker가 복구됐습니다. 대기 작업을 자동으로 재개합니다.',
+      'Docker recovered. Queued work resumes automatically.',
+    );
+  }
+  if (
     ui.state?.setup &&
     !data.setup &&
     data.rooms.some((r) => r.id === ui.selectedRoom && (r.default || r.waiting))
@@ -331,6 +367,14 @@ export async function saveSettings() {
 }
 export async function inspect() {
   ui.environment = await api<Environment>('environment');
+}
+export async function prepareRunner() {
+  try {
+    await api('prepare', {});
+  } catch (err) {
+    if (err instanceof Error && err.message === 'sandbox') throw Error('runner-prepare');
+    throw err;
+  }
 }
 export async function boot() {
   ui.booting = true;

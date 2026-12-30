@@ -197,7 +197,7 @@ func (x *run) work(ctx context.Context) (Result, error) {
 	}
 	x.cfg = x.agentSettings(x.p)
 	if err := x.Sandbox.Check(ctx); err != nil {
-		return Result{}, ErrSandbox
+		return Result{}, ErrRunnerUnavailable
 	}
 	previous, _, err := x.Store.Live(x.p.ID)
 	if err != nil {
@@ -374,12 +374,16 @@ func (e *Engine) Run(ctx context.Context, j Job) error {
 	if err != nil {
 		if ctx.Err() != nil {
 			err = ctx.Err()
+		} else if errors.Is(err, ErrSandbox) && e.Sandbox.Check(ctx) != nil {
+			// The engine may disappear during a container run. Do not retry
+			// malformed container output or a bad build on a healthy host.
+			err = ErrRunnerUnavailable
 		}
 		if fin := x.finish(Result{}, "", "", err); fin != nil {
 			return fin
 		}
 	}
-	if errors.Is(err, ErrChanged) || errors.Is(err, context.Canceled) || x.r.ID == "" {
+	if errors.Is(err, ErrChanged) || errors.Is(err, ErrRunnerUnavailable) || errors.Is(err, context.Canceled) || x.r.ID == "" {
 		return err
 	}
 	lang := x.r.Language
@@ -407,6 +411,9 @@ func (e *Engine) Run(ctx context.Context, j Job) error {
 }
 
 func HealthLabel(status, lang string) string {
+	if status == Bridge {
+		return Local(lang, "외부 봇 연결 대기", "Waiting for external bot")
+	}
 	if status == "waiting" {
 		return Local(lang, "게임 시작 대기", "Waiting for first game")
 	}
@@ -435,5 +442,9 @@ func CycleNotice(c Cycle, h Health, lang string) Notice {
 		phase = Local(lang, "개발 대기열에 추가했습니다.", "Queued for development.")
 	}
 	format := Local(lang, "🌊 %s · %d번째 수집\n대화 %d개 · 이미지 %d개\n%s\n\nPC  CPU %s · RAM %s\n에이전트  %s · 배포  %s · 연결  %s\n다음 수집 %s", "🌊 %s · Collection %d\n%d messages · %d images\n%s\n\nPC  CPU %s · RAM %s\nAgent  %s · Deploy  %s · Chat  %s\nNext %s")
-	return Notice{Text: fmt.Sprintf(format, c.Project.Name, c.Number, c.Count, c.Images, phase, percent(h.CPU), percent(h.RAM), HealthLabel(h.Agent, lang), HealthLabel(h.Deployment, lang), HealthLabel(h.Chat, lang), time.Unix(c.Next, 0).Local().Format("15:04 MST"))}
+	text := fmt.Sprintf(format, c.Project.Name, c.Number, c.Count, c.Images, phase, percent(h.CPU), percent(h.RAM), HealthLabel(h.Agent, lang), HealthLabel(h.Deployment, lang), HealthLabel(h.Chat, lang), time.Unix(c.Next, 0).Local().Format("15:04 MST"))
+	if h.Docker.Blocked() {
+		text += "\n\n" + h.Docker.Alert(lang)
+	}
+	return Notice{Text: text}
 }

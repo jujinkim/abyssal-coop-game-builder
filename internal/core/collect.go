@@ -9,8 +9,18 @@ import (
 	"time"
 )
 
+// Native providers can report timestamps rounded to the second. The bridge
+// requires milliseconds so a delayed pre-consent event in the same second
+// cannot enter the backlog.
+func consentTime(platform string, at time.Time) int64 {
+	if platform == Bridge {
+		return at.UnixMilli()
+	}
+	return at.Unix()
+}
+
 func (s *Store) Consent(r Room, l Link, author string, join bool, now time.Time) error {
-	if !ValidAccount(author) {
+	if !ValidActor(l.Platform, author) {
 		return ErrDenied
 	}
 	actor := s.Vault.Account(l.Platform, author)
@@ -27,7 +37,7 @@ func (s *Store) Consent(r Room, l Link, author string, join bool, now time.Time)
 		}
 		for _, x := range live.Links {
 			if x.Key() == l.Key() && (x.Platform != Telegram || x.TelegramApproved) {
-				_, err = tx.Exec("INSERT OR IGNORE INTO consent VALUES(?,?,?,?)", s.linkID(r.ID, l), actor, ID(), now.Unix())
+				_, err = tx.Exec("INSERT OR IGNORE INTO consent VALUES(?,?,?,?)", s.linkID(r.ID, l), actor, ID(), consentTime(l.Platform, now))
 				return err
 			}
 		}
@@ -171,7 +181,7 @@ func (s *Store) Route(r Room, text string) (Project, string, bool, error) {
 func (s *Store) Collect(ctx context.Context, in Incoming, now time.Time) (bool, error) {
 	seq := s.receiveSeq.Add(1)
 	text := strings.TrimSpace(in.Text)
-	if in.Bot || in.Action != "" || strings.HasPrefix(text, "/") || strings.HasPrefix(text, "!") || !ValidAccount(in.Author) || in.ID == "" {
+	if in.Bot || in.Action != "" || strings.HasPrefix(text, "/") || strings.HasPrefix(text, "!") || !ValidActor(in.Link.Platform, in.Author) || in.ID == "" {
 		return false, nil
 	}
 	r, l, err := s.Lookup(in.Link)
@@ -191,7 +201,7 @@ func (s *Store) Collect(ctx context.Context, in Incoming, now time.Time) (bool, 
 	if in.At.IsZero() {
 		in.At = now
 	}
-	if in.At.Unix() < joined || in.At.After(now.Add(5*time.Minute)) {
+	if consentTime(l.Platform, in.At) < joined || in.At.After(now.Add(5*time.Minute)) {
 		return false, nil
 	}
 	if r.Default == "" && !strings.ContainsAny(text, "[]") {

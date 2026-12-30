@@ -186,7 +186,13 @@ func (a *App) acceptCommands(sent Config, commands []remoteAction) []string {
 			continue
 		}
 		if c.Enabled && v.Kind != "first-game" && v.Kind != "room-only" {
-			err := core.ErrInvalid
+			// A queued cloud action can arrive after the last native chat
+			// has been unlinked. External-only rooms are local.
+			r, err := a.Store.Room(v.Room)
+			if err != nil || !slices.ContainsFunc(r.Links, func(l core.Link) bool { return l.Platform == core.Discord || l.Platform == core.Telegram }) {
+				continue
+			}
+			err = core.ErrInvalid
 			if !core.HasSecret([]byte(v.Value), a.Deny(c)) {
 				err = a.Store.Apply(core.Owner, v.Action, time.Now())
 			}
@@ -198,6 +204,8 @@ func (a *App) acceptCommands(sent Config, commands []remoteAction) []string {
 				delete(a.startErrors, v.Room)
 				if err != nil {
 					a.startErrors[v.Room] = core.Code(err)
+				} else {
+					a.requestCheck()
 				}
 				a.mu.Unlock()
 				a.syncSoon()

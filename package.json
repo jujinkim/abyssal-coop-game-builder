@@ -9,7 +9,7 @@
     "check": "npm run types && svelte-check --tsconfig ./web/tsconfig.json && tsc -p cloud && npm run test:cloud",
     "test:cloud": "node --test --experimental-strip-types cloud/*.test.mts",
     "dry-run": "wrangler deploy --dry-run --config cloud/wrangler.jsonc && wrangler deploy --dry-run --config cloud/monitor.jsonc",
-    "format": "prettier --write 'web/src/**/*.{svelte,ts,css}' 'cloud/*.{ts,mts}' '!cloud/*-env.d.ts' 'scripts/*.mjs' package.json 'web/vite.config.ts' 'cloud/*.jsonc' 'internal/agent/runtime/*.mjs' 'internal/ship/worker.mjs'",
+    "format": "prettier --write 'web/src/**/*.{svelte,ts,css}' 'cloud/*.{ts,mts}' '!cloud/*-env.d.ts' 'scripts/*.mjs' 'examples/*.mjs' package.json 'web/vite.config.ts' 'cloud/*.jsonc' 'internal/agent/runtime/*.mjs' 'internal/ship/worker.mjs'",
     "build:go": "npm run build && go build -trimpath -o bin/acogb ./cmd/acogb",
     "test:ui": "node scripts/browser.mjs",
     "release": "npm run build && python3 scripts/package.py"

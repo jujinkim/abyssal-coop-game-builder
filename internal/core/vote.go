@@ -59,7 +59,7 @@ func (s *Store) StartPoll(j Job, room string, q Question, now time.Time) (Poll, 
 	return p, err
 }
 func (s *Store) Vote(room, poll, platform, account string, choice int, now time.Time) error {
-	if !ValidAccount(account) || platform != Telegram && platform != Discord {
+	if !ValidActor(platform, account) {
 		return ErrDenied
 	}
 	return s.tx(func(tx *sql.Tx) error {

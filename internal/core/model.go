@@ -14,31 +14,33 @@ import (
 const (
 	Discord  = "discord"
 	Telegram = "telegram"
+	Bridge   = "bridge"
 	Workers  = "workers"
 	Tunnel   = "tunnel"
 )
 
 var (
-	ErrInvalid     = errors.New("invalid")
-	ErrDenied      = errors.New("denied")
-	ErrUnknown     = errors.New("unknown-project")
-	ErrPaused      = errors.New("paused")
-	ErrChanged     = errors.New("changed")
-	ErrEmpty       = errors.New("empty")
-	ErrAgent       = errors.New("agent")
-	ErrAuth        = errors.New("auth")
-	ErrSandbox     = errors.New("sandbox")
-	ErrBuild       = errors.New("build")
-	ErrRules       = errors.New("rules")
-	ErrDeploy      = errors.New("deploy")
-	ErrRollback    = errors.New("rollback")
-	ErrSource      = errors.New("source")
-	ErrExpired     = errors.New("expired")
-	ErrUnavailable = errors.New("unavailable")
+	ErrInvalid           = errors.New("invalid")
+	ErrDenied            = errors.New("denied")
+	ErrUnknown           = errors.New("unknown-project")
+	ErrPaused            = errors.New("paused")
+	ErrChanged           = errors.New("changed")
+	ErrEmpty             = errors.New("empty")
+	ErrAgent             = errors.New("agent")
+	ErrAuth              = errors.New("auth")
+	ErrSandbox           = errors.New("sandbox")
+	ErrRunnerUnavailable = errors.New("runner-unavailable")
+	ErrBuild             = errors.New("build")
+	ErrRules             = errors.New("rules")
+	ErrDeploy            = errors.New("deploy")
+	ErrRollback          = errors.New("rollback")
+	ErrSource            = errors.New("source")
+	ErrExpired           = errors.New("expired")
+	ErrUnavailable       = errors.New("unavailable")
 )
 
 func Code(err error) string {
-	for _, e := range []error{ErrInvalid, ErrDenied, ErrUnknown, ErrPaused, ErrChanged, ErrEmpty, ErrAgent, ErrAuth, ErrSandbox, ErrBuild, ErrRules, ErrDeploy, ErrRollback, ErrSource, ErrExpired, ErrUnavailable} {
+	for _, e := range []error{ErrInvalid, ErrDenied, ErrUnknown, ErrPaused, ErrChanged, ErrEmpty, ErrAgent, ErrAuth, ErrSandbox, ErrRunnerUnavailable, ErrBuild, ErrRules, ErrDeploy, ErrRollback, ErrSource, ErrExpired, ErrUnavailable} {
 		if errors.Is(err, e) {
 			return e.Error()
 		}
@@ -66,6 +68,8 @@ type Link struct {
 	Channel          string `json:"channel"`
 	Guild            string `json:"guild,omitempty"`
 	TelegramApproved bool   `json:"telegramApproved,omitempty"`
+	// Bind queued replies to the original room even if an alias is reused.
+	bridgeRoom string
 }
 
 func (l Link) Key() string { return l.Platform + ":" + l.Channel }
@@ -120,14 +124,27 @@ func NewProject(room, name string) Project {
 func (p Project) Public() Project { p.Backup = ""; p.Host = ""; p.Port = 0; return p }
 
 var (
-	ValidID    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
-	ValidModel = regexp.MustCompile(`^[A-Za-z0-9][a-zA-Z0-9._:/-]{0,119}$`)
-	account    = regexp.MustCompile(`^[1-9][0-9]{0,23}$`)
-	repoName   = regexp.MustCompile(`^[a-zA-Z0-9_-]+/[a-zA-Z0-9_-][a-zA-Z0-9._-]*$`)
-	hostname   = regexp.MustCompile(`^[a-z0-9-]+(\.[a-z0-9-]+)+$`)
+	ValidID     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
+	ValidModel  = regexp.MustCompile(`^[A-Za-z0-9][a-zA-Z0-9._:/-]{0,119}$`)
+	account     = regexp.MustCompile(`^[1-9][0-9]{0,23}$`)
+	bridgeActor = regexp.MustCompile(`^[a-f0-9]{64}$`)
+	repoName    = regexp.MustCompile(`^[a-zA-Z0-9_-]+/[a-zA-Z0-9_-][a-zA-Z0-9._-]*$`)
+	hostname    = regexp.MustCompile(`^[a-z0-9-]+(\.[a-z0-9-]+)+$`)
 )
 
 func ValidAccount(a string) bool { return account.MatchString(a) }
+
+// Bridge adapters scope opaque sender IDs to the linked chat. These digests
+// must never be accepted by the account or dashboard login endpoints.
+func ValidActor(platform, id string) bool {
+	switch platform {
+	case Bridge:
+		return bridgeActor.MatchString(id)
+	case Discord, Telegram:
+		return ValidAccount(id)
+	}
+	return false
+}
 func ValidName(a string) bool {
 	return a != "" && a == strings.TrimSpace(a) && !strings.ContainsAny(a, "[]\n\r\t|/\\") && utf8.RuneCountInString(a) <= 48 && Clean(a, 48) == a
 }
@@ -153,7 +170,23 @@ func (r Room) Valid() bool {
 	}
 	seen := map[string]bool{}
 	for _, l := range r.Links {
-		if seen[l.Key()] || l.Platform != Telegram && l.Platform != Discord || l.Platform == Discord && (!ValidAccount(l.Channel) || !ValidAccount(l.Guild)) || l.Platform == Telegram && (!strings.HasPrefix(l.Channel, "-") || !ValidAccount(l.Channel[1:])) {
+		if seen[l.Key()] {
+			return false
+		}
+		switch l.Platform {
+		case Discord:
+			if !ValidAccount(l.Channel) || !ValidAccount(l.Guild) {
+				return false
+			}
+		case Telegram:
+			if !strings.HasPrefix(l.Channel, "-") || !ValidAccount(l.Channel[1:]) {
+				return false
+			}
+		case Bridge:
+			if !ValidID.MatchString(l.Channel) || l.Guild != "" || l.TelegramApproved {
+				return false
+			}
+		default:
 			return false
 		}
 		seen[l.Key()] = true
@@ -269,11 +302,12 @@ type SourceProvider interface {
 	Export(context.Context, string, string, io.Writer) error
 }
 type Health struct {
-	CPU        *int   `json:"cpu"`
-	RAM        *int   `json:"ram"`
-	Agent      string `json:"agent"`
-	Deployment string `json:"deployment"`
-	Chat       string `json:"chat"`
+	CPU        *int         `json:"cpu"`
+	RAM        *int         `json:"ram"`
+	Docker     DockerStatus `json:"docker,omitempty"`
+	Agent      string       `json:"agent"`
+	Deployment string       `json:"deployment"`
+	Chat       string       `json:"chat"`
 }
 type HealthProvider interface{ Health(context.Context) Health }
 type Command struct {

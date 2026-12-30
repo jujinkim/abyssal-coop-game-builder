@@ -109,6 +109,9 @@ func (s *Store) Advance(now time.Time) ([]Cycle, error) {
 		if _, err = tx.Exec("DELETE FROM seen WHERE expires<=?", now.Unix()); err != nil {
 			return err
 		}
+		if _, err = tx.Exec("DELETE FROM bridge_outbox WHERE expires<=?", now.UnixMilli()); err != nil {
+			return err
+		}
 		if len(due) > 0 {
 			if _, err = tx.Exec("DELETE FROM actions WHERE applied<?", now.Add(-72*time.Hour).Unix()); err != nil {
 				return err
@@ -132,12 +135,30 @@ func (s *Store) Restore(pid, commit string, now time.Time) error {
 	s.Signal()
 	return nil
 }
+
+// ResumeRunner releases interrupted jobs only after a successful host check.
+// The wait survives a restart and keeps later restores in project order.
+func (s *Store) ResumeRunner() error {
+	res, err := s.db.Exec("UPDATE jobs SET stage='' WHERE state='queued' AND stage='runner-wait'")
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		s.Signal()
+	}
+	return nil
+}
+
 func (s *Store) Claim(now time.Time) (Job, error) {
 	var j Job
 	err := s.tx(func(tx *sql.Tx) error {
 		for {
 			var cutoff int64
-			err := tx.QueryRow(`SELECT j.id,project,target,cutoff FROM jobs j JOIN projects p ON j.project=p.id WHERE j.state='queued' AND p.paused=0 AND NOT EXISTS(SELECT 1 FROM jobs b WHERE b.state='running' AND b.project=j.project) ORDER BY j.id LIMIT 1`).Scan(&j.ID, &j.Project, &j.Target, &cutoff)
+			err := tx.QueryRow(`SELECT j.id,project,target,cutoff FROM jobs j JOIN projects p ON j.project=p.id
+				WHERE j.state='queued' AND p.paused=0
+				AND NOT EXISTS(SELECT 1 FROM jobs b WHERE b.project=j.project AND
+					(b.state='running' OR (b.state='queued' AND b.stage='runner-wait')))
+				ORDER BY j.id LIMIT 1`).Scan(&j.ID, &j.Project, &j.Target, &cutoff)
 			if errors.Is(err, sql.ErrNoRows) {
 				j = Job{}
 				return nil
@@ -235,11 +256,15 @@ func (s *Store) Finish(j Job, res Result, commit, url string, cause error, now t
 		if err := tx.QueryRow("SELECT invalid FROM jobs WHERE id=? AND state='running'", j.ID).Scan(&invalid); err != nil {
 			return err
 		}
-		if invalid || errors.Is(cause, ErrChanged) || errors.Is(cause, context.Canceled) {
+		if invalid || errors.Is(cause, ErrChanged) || errors.Is(cause, context.Canceled) || errors.Is(cause, ErrRunnerUnavailable) {
+			stage := ""
+			if errors.Is(cause, ErrRunnerUnavailable) {
+				stage = "runner-wait"
+			}
 			if _, err := tx.Exec("UPDATE messages SET job=0 WHERE job=?", j.ID); err != nil {
 				return err
 			}
-			_, err := tx.Exec("UPDATE jobs SET state='queued',stage='',invalid=0 WHERE id=?", j.ID)
+			_, err := tx.Exec("UPDATE jobs SET state='queued',stage=?,started=0,invalid=0 WHERE id=?", stage, j.ID)
 			return err
 		}
 		state, code := "success", ""

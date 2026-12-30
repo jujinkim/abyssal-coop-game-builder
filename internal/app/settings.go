@@ -32,6 +32,7 @@ type Settings struct {
 	TelegramClient string             `json:"telegramClient"`
 	Dashboard      string             `json:"dashboard"`
 	RunnerImage    string             `json:"runnerImage,omitempty"`
+	BridgePort     int                `json:"bridgePort"`
 }
 type Config struct {
 	Settings
@@ -49,6 +50,8 @@ type Pair struct {
 }
 type App struct {
 	writes                  sync.Mutex
+	checkMu                 sync.Mutex
+	dockerAlerts            map[string]core.DockerStatus
 	handoffError            string
 	startErrors             map[string]string
 	connected               *chat.Hub
@@ -80,11 +83,13 @@ func Open(root string) (*App, error) {
 		return nil, err
 	}
 	a := &App{Store: s, Root: dir, Scratch: filepath.Join(dir, "scratch"), Instance: s.Vault.Hash("instance")[:14], signal: make(chan struct{}, 1), syncNow: make(chan struct{}, 1), probe: make(chan struct{}, 1), reports: make(chan core.Cycle, 64)}
-	a.cfg = Config{Settings: Settings{Language: "ko", Concurrent: 2, Minutes: 30, Default: core.AgentSettings{Provider: "codex"}}, Secrets: map[string]string{}}
+	a.cfg = Config{Settings: Settings{Language: "ko", Concurrent: 2, Minutes: 30, BridgePort: 41771, Default: core.AgentSettings{Provider: "codex"}}, Secrets: map[string]string{}}
 	if err = s.Get("config", &a.cfg); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		s.Close()
 		return nil, err
 	}
+	// Only successfully delivered faults need a recovery notice after restart.
+	_ = s.Get("docker-alerts", &a.dockerAlerts)
 	s.Protect(a.Deny(a.cfg))
 	if err = os.MkdirAll(a.Scratch, 0700); err != nil {
 		s.Close()
@@ -120,6 +125,9 @@ func (a *App) configView() map[string]any {
 	return map[string]any{"settings": c.Settings, "configured": set, "adminCount": len(c.Admins), "instance": a.Instance, "handoff": platform}
 }
 func (a *App) persist(c Config) error {
+	if c.BridgePort < 1024 || c.BridgePort > 65535 {
+		return core.ErrInvalid
+	}
 	if c.Language != "ko" && c.Language != "en" || c.Step < 0 || c.Step > 6 || c.Concurrent < 1 || c.Concurrent > 16 || c.Minutes < 1 || c.Minutes > 180 || !c.Default.Valid() || c.Default.Provider == "" || c.Account != "" && !accountID.MatchString(c.Account) || c.RunnerImage != "" && !localImage.MatchString(c.RunnerImage) {
 		return core.ErrInvalid
 	}
@@ -155,21 +163,28 @@ func (a *App) setConfig(c Config) {
 		a.receipts = nil
 	}
 	a.Store.Protect(a.Deny(c))
+	if c.Enabled != a.cfg.Enabled || c.Pending == nil && a.cfg.Pending != nil {
+		// The paired setup preview never counts as an alert sent to a room.
+		a.health = core.Health{}
+	}
 	a.cfg = c
 	a.Store.Signal()
-	if c.Enabled {
-		select {
-		case a.probe <- struct{}{}:
-		default:
-		}
+	if c.Enabled || c.Pending != nil {
+		a.requestCheck()
 	}
+	a.refreshChat()
+}
+func (a *App) requestCheck() {
 	select {
-	case a.signal <- struct{}{}:
+	case a.probe <- struct{}{}:
 	default:
 	}
 }
 func (a *App) Update(set Settings, secrets map[string]string, clear []string) error {
 	c := a.Config()
+	if set.BridgePort == 0 {
+		set.BridgePort = c.BridgePort
+	}
 	// Provisioned destinations and daemon state change only on their own paths.
 	set.Dashboard = c.Dashboard
 	set.Enabled = c.Enabled
@@ -207,7 +222,9 @@ func (a *App) Wrangler(c Config) ship.Wrangler {
 	return ship.Wrangler{Token: c.Secrets["cloudflare"], Account: c.Account, Scratch: a.Scratch}
 }
 func (a *App) Hub(c Config) *chat.Hub {
-	return chat.NewHub(c.Secrets["discord"], c.Secrets["telegram"])
+	h := chat.NewHub(c.Secrets["discord"], c.Secrets["telegram"])
+	h.AddBridge(a.Store, c.BridgePort)
+	return h
 }
 func (a *App) Pair() Pair {
 	a.mu.RLock()
@@ -342,6 +359,10 @@ func (a *App) SaveRoom(v RoomChange) (core.Room, error) {
 		a.mu.Unlock()
 	}
 	r.Owners = nil
+	if c.Enabled {
+		a.refreshChat()
+		a.requestCheck()
+	}
 	a.syncSoon()
 	return r, nil
 }

@@ -14,6 +14,7 @@
   import ProjectFields from './ProjectFields.svelte';
   import StartMode from './StartMode.svelte';
   import Sea from './Sea.svelte';
+  import DockerAlert from './DockerAlert.svelte';
 
   const setup = $derived(ui.state?.setup);
   const platform = $derived(ui.config?.handoff || setup?.platform);
@@ -70,6 +71,7 @@
     <div class="pad">
       <em>{service} · {tr('연결 완료', 'Linked')}</em>
       <h1>{tr('대시보드에서 이어서 설정', 'Continue in the dashboard')}</h1>
+      <DockerAlert status={ui.state?.health?.docker} preview />
       <p>
         {tr(
           '연결 명령을 보낸 계정으로 로그인하세요. 방만 초기화하거나 게임을 바로 만들 수 있습니다.',
@@ -98,6 +100,7 @@
   <form class="first" onsubmit={start}>
     <div class="titleRow"><em><Radio size={16} /> {service} · {tr('관리자', 'Administrator')}</em></div>
     <h1>{tr('방 초기 설정', 'Set up your room')}</h1>
+    <DockerAlert status={ui.state?.health?.docker} preview />
     <p>
       {tr(
         '방 이름을 정하고 첫 게임을 언제 만들지 선택하세요.',

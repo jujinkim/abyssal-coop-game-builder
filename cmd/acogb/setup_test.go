@@ -28,6 +28,8 @@ type wizardTest struct {
 	calls, hidden                   []string
 	pair                            app.Pair
 	multiple, missingLogin, expired bool
+	docker                          core.DockerStatus
+	prepareErr                      error
 }
 
 func newWizard(t *testing.T, answers ...string) *wizardTest {
@@ -70,8 +72,12 @@ func (m *wizardTest) request(_ context.Context, path string, input, output any) 
 	case "state":
 		reply = map[string]any{"lastSync": time.Now().Unix(), "online": m.cfg.Settings.Enabled}
 	case "environment":
-		reply = map[string]bool{"git": true, "engine": true, "wrangler": true}
+		if m.docker == "" {
+			m.docker = core.RunnerMissing
+		}
+		reply = map[string]any{"git": true, "wrangler": true, "docker": m.docker != core.DockerMissing, "dockerStatus": m.docker, "engine": m.docker == core.RunnerMissing || m.docker == core.CustomRunnerMissing || m.docker == core.DockerReady, "runner": m.docker == core.DockerReady}
 	case "prepare":
+		return m.prepareErr
 	case "agent":
 		if !m.cfg.Configured[m.cfg.Settings.Default.Provider] {
 			return core.ErrAuth
@@ -137,6 +143,34 @@ func (m *wizardTest) request(_ context.Context, path string, input, output any) 
 		return err
 	}
 	return json.Unmarshal(data, output)
+}
+
+func TestSetupCanLinkWithoutDocker(t *testing.T) {
+	for _, tc := range []struct {
+		status     core.DockerStatus
+		prepareErr error
+		hint       string
+	}{
+		{core.DockerMissing, nil, "Install Docker"},
+		{core.DockerOffline, nil, "docker info"},
+		{core.DockerDenied, nil, "permissions"},
+		{core.CustomRunnerMissing, nil, "custom Docker image"},
+		{core.RunnerMissing, core.ErrSandbox, "free disk space"},
+	} {
+		t.Run(string(tc.status), func(t *testing.T) {
+			m := newWizard(t, "", "sample-ai", "", "sample-bot", "sample-secret", "y", "y", "yes")
+			m.docker, m.prepareErr = tc.status, tc.prepareErr
+			if err := m.w.run(false, false); err != nil {
+				t.Fatal(err)
+			}
+			if m.cfg.Handoff != core.Discord || !strings.Contains(m.output.String(), tc.hint) || !strings.Contains(m.output.String(), "will wait for Docker") {
+				t.Fatal("expected actionable warning and successful handoff")
+			}
+			if slices.Contains(m.calls, "prepare") != (tc.status == core.RunnerMissing) {
+				t.Fatal("incorrect runner build attempt")
+			}
+		})
+	}
 }
 
 func TestSetupDiscordThenResumeAndCancel(t *testing.T) {

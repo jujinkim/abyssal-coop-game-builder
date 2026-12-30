@@ -208,6 +208,34 @@ func openUI(ctx context.Context, root string, printOnly bool) error {
 	}
 	return nil
 }
+
+func (s session) runner(ctx context.Context, prepare bool) error {
+	var info struct {
+		Status   core.DockerStatus
+		Language string
+	}
+	if err := s.request(ctx, "docker", nil, &info); err != nil {
+		return err
+	}
+	if prepare && info.Status == core.RunnerMissing {
+		fmt.Println(core.Local(info.Language, "Docker 실행 이미지 준비 중…", "Preparing the Docker runner…"))
+		if err := s.request(ctx, "prepare", struct{}{}, nil); err != nil {
+			fmt.Fprintln(os.Stderr, core.Local(info.Language, "서버의 인터넷 연결과 디스크 여유 공간을 확인하고 다시 시도하세요.", "Check the host’s network connection and free disk space, then retry."))
+			return err
+		}
+		info.Status = core.DockerReady
+	}
+	if info.Status == core.DockerReady {
+		fmt.Println(core.Local(info.Language, "Docker · 실행 환경 준비 완료", "Docker · Runner ready"))
+		return nil
+	}
+	fmt.Println(info.Status.Advice(info.Language))
+	if prepare {
+		return core.ErrSandbox
+	}
+	return nil
+}
+
 func run() error {
 	home, err := os.UserConfigDir()
 	if err != nil {
@@ -215,7 +243,7 @@ func run() error {
 	}
 	dir := flag.String("data", filepath.Join(home, "ACOGB"), "private state directory")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "acogb [--data DIR] [init | setup | open | url | serve | stop | status | service install|remove|status | version]\nacogb init --help    CLI 초기 설정 / Set up from a terminal")
+		fmt.Fprintln(os.Stderr, "acogb [--data DIR] [init | setup | bridge | prepare | open | url | serve | stop | status | service install|remove|status | version]\nacogb init --help    CLI 초기 설정 / Set up from a terminal\nacogb bridge --help  외부 봇 연결 / Connect an external bot\nacogb prepare        Docker 실행 이미지 준비 / Prepare the Docker runner")
 	}
 	flag.Parse()
 	if flag.Arg(0) == "version" {
@@ -232,12 +260,20 @@ func run() error {
 	ctx, end := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer end()
 	switch flag.Arg(0) {
+	case "bridge":
+		return runBridge(ctx, root, flag.Args()[1:])
 	case "init", "setup":
 		return runSetup(ctx, root, flag.Args()[1:])
 	case "serve":
 		return serve(ctx, root)
 	case "service":
 		return app.Service(ctx, root, flag.Arg(1))
+	case "prepare":
+		s, err := ensureDaemon(ctx, root)
+		if err != nil {
+			return err
+		}
+		return s.runner(ctx, true)
 	case "stop", "status":
 		s, err := load(root)
 		if err != nil {
@@ -250,7 +286,7 @@ func run() error {
 			return err
 		}
 		fmt.Println("ACOGB running on " + s.Host)
-		return nil
+		return s.runner(ctx, false)
 	case "", "open", "url":
 		return openUI(ctx, root, flag.Arg(0) == "url")
 	default:

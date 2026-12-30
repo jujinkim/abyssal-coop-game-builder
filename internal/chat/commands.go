@@ -16,7 +16,7 @@ type Registry struct{ commands []core.Command }
 
 func (g *Registry) Register(c core.Command) { g.commands = append(g.commands, c) }
 func (g *Registry) Help(role core.Role, lang string) string {
-	lines := []string{core.Local(lang, "Discord !명령 · Telegram /명령", "Discord !command · Telegram /command")}
+	lines := []string{core.Local(lang, "!명령 · /명령", "!command · /command")}
 	for _, c := range g.commands {
 		if role >= c.Required {
 			lines = append(lines, c.Name+"  "+core.Local(lang, c.Korean, c.English))
@@ -51,10 +51,11 @@ func Invitation(lang string) core.Notice {
 }
 
 type Handler struct {
-	Store    *core.Store
-	Hub      *Hub
-	Admins   []string
-	Commands core.CommandRegistry
+	Store        *core.Store
+	Hub          *Hub
+	Admins       []string
+	Commands     core.CommandRegistry
+	DockerStatus func() core.DockerStatus
 }
 
 func NewHandler(s *core.Store, h *Hub, admins []string) *Handler {
@@ -64,12 +65,17 @@ func NewHandler(s *core.Store, h *Hub, admins []string) *Handler {
 		return Invitation(r.Language), nil
 	}})
 	g.Register(core.Command{Name: "leave", English: "Withdraw and delete pending input", Korean: "철회 및 미처리 자료 삭제"})
-	g.Register(core.Command{Name: "status", English: "Games and play links", Korean: "게임 현황과 플레이 링크", Apply: func(_ context.Context, r core.Room, _ string) (core.Notice, error) {
+	g.Register(core.Command{Name: "status", English: "Games, alerts and play links", Korean: "게임 현황, 장애 안내와 플레이 링크", Apply: func(_ context.Context, r core.Room, _ string) (core.Notice, error) {
 		ps, e := s.Projects(r.ID)
 		if e != nil {
 			return core.Notice{}, e
 		}
 		lines := []string{r.Name}
+		if receiver.DockerStatus != nil {
+			if alert := receiver.DockerStatus().Alert(r.Language); alert != "" {
+				lines = append(lines, alert)
+			}
+		}
 		if len(ps) == 0 {
 			waiting, err := s.Waiting(r.ID, time.Now())
 			if err != nil {
@@ -137,7 +143,7 @@ func NewHandler(s *core.Store, h *Hub, admins []string) *Handler {
 	return receiver
 }
 func (h *Handler) Receive(ctx context.Context, in core.Incoming) error {
-	if in.Bot || !core.ValidAccount(in.Author) {
+	if in.Bot || !core.ValidActor(in.Link.Platform, in.Author) {
 		return nil
 	}
 	s := h.Store
@@ -176,12 +182,15 @@ func (h *Handler) Receive(ctx context.Context, in core.Incoming) error {
 	if strings.HasPrefix(text, "!") || strings.HasPrefix(text, "/") {
 		id := s.Vault.Account(l.Platform, in.Author)
 		role := core.Participant
-		if slices.Contains(h.Admins, id) {
+		if l.Platform != core.Bridge && slices.Contains(h.Admins, id) {
 			role = core.Admin
-		} else if slices.Contains(r.Owners, id) {
+		} else if l.Platform != core.Bridge && slices.Contains(r.Owners, id) {
 			role = core.Owner
 		}
 		notice, e := h.Commands.Execute(ctx, r, role, text)
+		if e == nil && key == "help" && l.Platform == core.Bridge {
+			notice.Text += core.Local(r.Language, "\n!agree  안내 확인 후 참여 동의\n!vote 투표ID 보기번호  투표", "\n!agree  Consent after reading the invitation\n!vote poll-id option-number  Vote")
+		}
 		if e == core.ErrUnknown {
 			return nil
 		}

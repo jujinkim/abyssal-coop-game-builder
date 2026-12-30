@@ -4,6 +4,8 @@ import { mkdir, mkdtemp, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { createServer } from 'node:net';
+import { openBridge } from '../examples/bridge.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
@@ -14,8 +16,8 @@ await mkdir(shots, { recursive: true });
 const issues = [];
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
 let server;
-const start = async (root = dir) => {
-  server = spawn('bin/acogb', ['--data', root, 'serve'], { stdio: 'inherit' });
+const start = async (root = dir, env = process.env) => {
+  server = spawn('bin/acogb', ['--data', root, 'serve'], { stdio: 'inherit', env });
   for (let i = 0; i < 100; i++) {
     try {
       const s = JSON.parse(await readFile(join(root, 'control.json'), 'utf8'));
@@ -148,8 +150,102 @@ try {
   const config = await page.evaluate(async () => (await fetch('/api/config')).json());
   await stop();
   const collectingRoot = join(dir, 'collecting');
-  await page.goto(await start(collectingRoot));
+  // Only the disposable host loses its CLI search path.
+  const withoutDocker = { ...process.env, PATH: join(dir, 'empty-bin') };
+  // A standalone chat with no platform, agent, or Cloudflare credentials.
+  const reserve = createServer().listen(0, '127.0.0.1');
+  await once(reserve, 'listening');
+  const port = reserve.address().port;
+  reserve.close();
+  await once(reserve, 'close');
+  await page.goto(await start(join(dir, 'external'), withoutDocker));
   await page.getByText('서버 환경 검사').waitFor();
+  await step(3);
+  await click('외부 봇 API');
+  await page.getByLabel('로컬 API 포트').fill(String(port));
+  await shot('bridge-connect-phone', true);
+  await step(6);
+  await page.getByPlaceholder('예) 심해 탐험대').fill('수중 정원');
+  await page.getByRole('radio', { name: '방만 초기화' }).check();
+  await page.getByLabel('플랫폼', { exact: true }).selectOption('bridge');
+  await page.getByLabel('외부 채널 별칭').fill('kakao-test');
+  await click('외부 채널 추가');
+  await shot('bridge-room-phone', true);
+  await click('다음 단계');
+  async function downloadKey(label) {
+    const download = page.waitForEvent('download');
+    await click(label);
+    const file = await download;
+    assert.equal(file.suggestedFilename(), 'acogb-bridge-kakao-test.json');
+    const path = await file.path();
+    const credential = JSON.parse(await readFile(path, 'utf8'));
+    assert.equal(credential.url, 'http://127.0.0.1:' + port + '/v1');
+    assert.ok(!(await page.content()).includes(credential.token));
+    const bot = await openBridge(path);
+    await file.delete();
+    return bot;
+  }
+  const bot = await downloadKey('연결 파일 발급');
+  await page.getByText('서버 시작 대기').waitFor();
+  await shot('bridge-key-phone', true);
+  await click('서버 시작');
+  await page.getByText('모은 대화 0개').waitFor();
+  const send = (id, text) => bot.event({ id, author: 'U01', at: Date.now(), text });
+  await send('one', '!join');
+  const invitations = await bot.poll();
+  assert.ok(invitations.some((n) => n.actions?.[0].action === 'join' && n.text.includes('!agree')));
+  await bot.poll(invitations.map((n) => n.id));
+  assert.match((await send('two', '!agree')).reply, /Joined/);
+  await send('three', '잠수함');
+  assert.equal((await send('three', '잠수함')).duplicate, true);
+  await click('새로고침');
+  await page.getByText('모은 대화 1개').waitFor();
+  await send('four', '!status');
+  assert.ok((await bot.poll()).some((n) => n.text.includes('Docker') && n.text.includes('대화 1개')));
+  await send('five', '!leave');
+  await click('새로고침');
+  await page.getByText('모은 대화 0개').waitFor();
+  await click('방 설정');
+  await page.getByText('공지 수신 연결됨').waitFor();
+  await shot('bridge-manage-phone', true);
+  page.once('dialog', (dialog) => dialog.accept());
+  const nextBot = await downloadKey('키 교체 및 다운로드');
+  await assert.rejects(bot.poll(), { status: 401 });
+  // The example client never acknowledges a failed send. Confirm the same
+  // item returns and that only successful deliveries drain the outbox.
+  await nextBot.event({ id: 'six', author: 'U01', at: Date.now(), text: '!join' });
+  let failedID;
+  await assert.rejects(
+    nextBot.relay(async (notice) => {
+      failedID = notice.id;
+      throw Error('Simulated delivery failure');
+    }, AbortSignal.timeout(2500)),
+    /Simulated delivery failure/,
+  );
+  const pendingNotices = await nextBot.poll();
+  assert.ok(failedID && pendingNotices.some((n) => n.id === failedID));
+  const delivered = new Set();
+  const controller = new AbortController();
+  const relaying = nextBot.relay(async (notice) => {
+    delivered.add(notice.id);
+  }, controller.signal);
+  try {
+    for (let i = 0; i < 50 && (await nextBot.poll()).length; i++) await delay(40);
+    assert.equal((await nextBot.poll()).length, 0);
+    assert.ok(pendingNotices.every((n) => delivered.has(n.id)));
+  } finally {
+    controller.abort();
+    await relaying;
+  }
+  await page.keyboard.press('Escape');
+  await stop();
+  const alert = page.locator('.dockerAlert');
+  await page.goto(await start(collectingRoot, withoutDocker));
+  await page.getByText('서버 환경 검사').waitFor();
+  await page.getByText('서버에서 Docker를 찾을 수 없습니다').waitFor();
+  await step(2);
+  await alert.getByText(/방 연결과 대화 수집/).waitFor();
+  await shot('docker-setup-phone', true);
   await step(6);
   await page.getByPlaceholder('예) 심해 탐험대').fill('대화방');
   await page.getByRole('radio', { name: '방만 초기화' }).check();
@@ -163,22 +259,30 @@ try {
   await page.reload();
   await click('서버 시작');
   await page.getByText('모은 대화 0개').waitFor();
+  await alert.getByText(/계속 모읍니다/).waitFor();
+  await click('다시 검사');
+  await alert.getByText(/Docker를 설치/).waitFor();
+  await shot('docker-missing-phone', true);
   await stop();
-  await page.goto(await start(collectingRoot));
+  await page.goto(await start(collectingRoot, withoutDocker));
   await page.getByText('모은 대화 0개').waitFor();
+  await alert.waitFor();
   await page.getByLabel('게임 이름').fill('빈 바다');
   assert.ok(await button('대화로 시작하기').isDisabled());
   await page.getByLabel('대화 범위').selectOption('new');
   page.once('dialog', (dialog) => dialog.accept());
   await click('새 대화부터 시작하기');
   await button('게임 설정').waitFor();
+  await alert.waitFor();
+  await shot('docker-dashboard-phone', true);
   const dashboard = 'https://acogb-dash-local.example.workers.dev';
   let pending = true,
     collecting = false,
     queued = false,
     remote = false,
     online = false,
-    submitted;
+    submitted,
+    docker = 'runner-missing';
   const room = snapshot.rooms[0];
   const id = room.id;
   await page.route('**/api/**', (route) => {
@@ -198,11 +302,17 @@ try {
       case 'handoff/cancel':
         pending = false;
         return route.fulfill({ json: { ok: true } });
+      case 'prepare':
+        assert.ok(!remote);
+        assert.equal(request.method(), 'POST');
+        docker = 'ok';
+        return route.fulfill({ json: { ok: true } });
       case 'state':
         if (collecting)
           return route.fulfill({
             json: {
               ...snapshot,
+              health: { ...snapshot.health, docker },
               online: true,
               rooms: [
                 {
@@ -221,10 +331,12 @@ try {
               ],
             },
           });
-        if (!pending) return route.fulfill({ json: snapshot });
+        if (!pending)
+          return route.fulfill({ json: { ...snapshot, health: { ...snapshot.health, docker } } });
         return route.fulfill({
           json: {
             rooms: remote ? [{ id, role: 3, projects: [] }] : [],
+            health: { docker },
             online,
             setup: remote ? { platform: 'discord', queued } : undefined,
           },
@@ -248,8 +360,13 @@ try {
   page.once('dialog', (dialog) => dialog.accept());
   await click('이관 취소');
   await button('게임 설정').waitFor();
+  await alert.getByText(/acogb prepare/).waitFor();
+  await click('실행 이미지 준비');
+  await alert.waitFor({ state: 'hidden' });
+  assert.equal(docker, 'ok');
   remote = true;
   pending = true;
+  docker = 'docker-offline';
   await page.reload();
   const first = button('첫 게임 시작');
   await first.waitFor();
@@ -259,12 +376,15 @@ try {
   online = true;
   await click('상태 확인');
   assert.ok(await first.isEnabled());
+  await alert.getByText(/Docker Desktop/).waitFor();
+  assert.equal(await alert.getByRole('button').count(), 0);
   await page.getByLabel('수집 주기').selectOption({ label: '40분' });
   await page.getByLabel('일상 대화 포함').uncheck();
   await shot('handoff-phone', true);
   await page.setViewportSize({ width: 1280, height: 900 });
   await click('English로 보기');
   await button('Start first game').waitFor();
+  await alert.getByText('Cannot connect to Docker').waitFor();
   await shot('handoff-en', true);
   await click('Start first game');
   assert.deepEqual(submitted, {
@@ -281,6 +401,8 @@ try {
   pending = false;
   await page.getByText(/Server started.*!join/).waitFor({ timeout: 9000 });
   await button('Game settings').waitFor();
+  await alert.getByText(/docker info/).waitFor();
+  await shot('docker-remote', true);
   await click('한국어로 보기');
   pending = true;
   queued = false;
@@ -293,7 +415,13 @@ try {
   pending = false;
   queued = false;
   collecting = true;
+  docker = 'docker-denied';
   await click('상태 확인');
+  await alert.getByText(/사용 권한/).waitFor();
+  assert.equal(await alert.getByRole('button').count(), 0);
+  docker = 'ok';
+  await click('새로고침');
+  await alert.waitFor({ state: 'hidden' });
   if (await button('닫기').count()) await click('닫기');
   await page.getByText('모은 대화 21개').waitFor();
   await page.getByText('21개', { exact: true }).waitFor();
@@ -329,7 +457,7 @@ try {
   await button('게임 설정').waitFor();
   assert.deepEqual(issues, []);
   console.log(
-    'Setup, restart, KO/EN, local project management, dashboard handoff, desktop/mobile and accessibility passed.',
+    'Setup, restart, KO/EN, local project management, external bot API, dashboard handoff, desktop/mobile and accessibility passed.',
   );
 } catch (e) {
   await page.screenshot({ path: shots + '/failure.png', fullPage: true }).catch(() => {});

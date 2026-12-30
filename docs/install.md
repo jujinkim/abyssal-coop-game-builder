@@ -40,8 +40,15 @@
 | `./acogb init --start game` | 방과 게임 이름을 입력하고 기본 설정으로 시작 |
 | `./acogb init --local` | AI와 봇 인증 후 로컬 화면 4단계에서 계속 |
 | `./acogb init --cancel` | 대기 중인 이관 취소. 저장된 키와 Cloudflare 자원은 유지 |
+| `./acogb bridge init "탐험대" lounge acogb-bridge-lounge.json` | [외부 봇 전용 첫 방](bridge.md)을 열고 연결 파일 발급. 마지막에 게임 이름 추가 가능 |
 
-`setup`은 `init`과 같습니다. 영어는 `--lang en`, 별도 데이터 폴더는 `./acogb --data 경로 init`을 사용합니다. 아래 1단계의 프로그램을 준비한 뒤 진행하세요.
+`setup`은 `init`과 같습니다. 영어는 `--lang en`, 별도 데이터 폴더는 `./acogb --data 경로 init`을 사용합니다. 원격 대시보드 설정에는 아래 1단계의 Git과 Wrangler가 필요합니다.
+
+Docker 설치 전에도 방 연결과 수집을 시작할 수 있습니다. 게임 개발에는 서버 PC의 Docker가 필요합니다. `init`은 Docker가 실행 중이고 기본 이미지가 없으면 이미지를 준비합니다. 준비에 실패해도 설정을 이어갈 수 있습니다. [장애 안내](operations.md#docker)에 따라 환경을 복구한 뒤 `./acogb status`로 확인하세요.
+
+### Discord·Telegram으로 초기 설정
+
+`bridge init`을 실행했다면 아래 인증·이관 단계를 건너뛰고 [연결 파일을 외부 봇에 적용](bridge.md)하세요. 이 파일에는 채널 전용 키가 들어 있으므로 본인만 읽을 수 있는 위치에 보관하세요.
 
 1. AI와 채팅 플랫폼을 각각 하나 선택합니다. API 키와 봇 토큰은 터미널의 숨김 입력란에만 넣으세요. 저장한 비밀값은 Enter로 유지합니다. 입력 중 `:local`을 쓰면 저장한 단계부터 로컬 화면으로 넘어갑니다.
 2. [Discord](#discord)는 봇 토큰을 확인하면 앱 ID를 자동으로 읽어 초대 링크를 출력합니다. 기존 서버에 초대하고 비공개 테스트 채널의 **채널 보기**와 **메시지 보내기** 권한을 확인하세요. **Default Install Settings**가 없어도 됩니다.
@@ -58,7 +65,7 @@
 - 이 PC는 계속 켜 두세요. 절전 중에는 새 메시지를 받거나 게임을 개발할 수 없습니다. 같은 사용자 계정으로 실행하세요.
 - [Git](https://git-scm.com/downloads), [Docker Desktop 또는 Engine](https://docs.docker.com/get-started/get-docker/), [Node.js](https://nodejs.org/en/download)를 설치합니다. 이 빌드는 Node.js 22.20으로 확인했습니다. Windows의 Docker Desktop은 Linux 컨테이너 모드를 사용합니다.
 - Cloudflare 배포 도구를 설치합니다. 터미널에서 `npm install -g wrangler@4.177.0`을 실행합니다. 이미 설치했다면 `wrangler --version`으로 확인합니다.
-- 터미널에서 `git --version`과 `docker info`가 정상인지 확인합니다. 프로그램을 설치한 후 `acogb stop`으로 데몬을 종료하고 다시 실행해야 새 경로가 반영됩니다.
+- 터미널에서 `git --version`을 확인합니다. 게임 개발을 시작할 때는 `docker info`도 확인합니다. 설치 후 PATH를 변경했다면 `acogb stop`으로 데몬을 종료하고 다시 실행해야 새 경로가 반영됩니다.
 - 브라우저가 뜨지 않으면 `acogb url`로 접속 주소를 확인합니다. **주소의 키로 이 PC를 관리할 수 있으므로 공유하지 마세요.** 원격 PC는 [SSH 접속 방법](operations.md)을 참고하세요.
 
 ## 2. AI 에이전트
@@ -69,7 +76,9 @@ Codex는 [OpenAI API 키](https://platform.openai.com/api-keys), Claude Code는 
 
 ## 3. 봇 연결
 
-둘 중 한 플랫폼만 준비해도 됩니다. 설치 전 운영자가 사용할 AI 제공자, 게임 공개 범위와 [개인정보 처리 방법](privacy.md)을 참여자에게 알려 주세요.
+**외부 봇 API**를 쓰면 Slack이나 카카오톡 등에서 운영하는 봇을 직접 연결할 수 있습니다. 플랫폼 인증과 메시지 송수신은 외부 봇이 담당합니다. 외부 봇만으로 방을 열려면 6단계에서 **플랫폼 → 외부 봇 API → 외부 채널 추가**를 선택하고 7단계에서 **연결 파일 발급 → 서버 시작**을 누르세요. 이때 로컬 대시보드를 사용하며 Discord·Telegram 토큰과 원격 대시보드 설정은 생략할 수 있습니다. [연동 규격과 예제](bridge.md)를 참고하세요.
+
+한 플랫폼만 준비해도 됩니다. 설치 전 운영자가 사용할 AI 제공자, 게임 공개 범위와 [개인정보 처리 방법](privacy.md)을 참여자에게 알려 주세요.
 
 <a id="discord"></a>
 
@@ -115,13 +124,16 @@ https://discord.com/oauth2/authorize?client_id=APP_ID&scope=bot&permissions=3072
 ## 5. 대시보드와 감시
 
 1. Discord는 **OAuth2 → Client Information**의 Client Secret과 Application ID를 준비하세요. Telegram은 **BotFather → My Bots → Bot Settings → Web Login**에서 [로그인 설정](https://core.telegram.org/bots/telegram-login)을 열고 Client ID와 Client Secret을 준비합니다. 봇 토큰과 로그인용 Client Secret은 각각 다른 값입니다.
-2. **Cloudflare 구성**을 누르면 실제 계정에 `acogb-state-…` D1, `acogb-dash-…` 대시보드, `acogb-watch-…` 감시 Worker를 만들거나 갱신합니다. 대시보드와 감시 Worker의 봇 자격 증명은 Worker Secrets로 전달됩니다.
+2. **Cloudflare 구성**을 누르면 실제 계정에 `acogb-state-…` D1, `acogb-dash-…` 대시보드, `acogb-watch-…` 감시 Worker를 만들거나 갱신합니다. Discord·Telegram 봇 자격 증명은 Worker Secrets로 전달됩니다. 외부 봇 전용 키는 전송하지 않습니다.
 3. 구성 후 표시된 **실제 주소**를 복사하세요. Discord의 **OAuth2 → Redirects → Add Redirect**에 `/api/callback/discord`로 끝나는 전체 주소를 등록하고 저장합니다. Telegram은 **Web Login → Allowed URLs**에 대시보드 origin과 `/api/callback/telegram` 콜백을 등록합니다. `<subdomain>`이 남은 예시 주소를 등록하지 마세요.
 4. 봇 토큰이나 로그인 키를 바꾸면 **Cloudflare 구성**을 다시 실행합니다. 이 단계를 건너뛰면 원격 로그인과 독립 장애 감시가 동작하지 않습니다.
 
 ## 6. 방과 첫 게임
 
-방 이름을 정하고 **연결 코드 발급**을 누릅니다. 5분 안에 테스트 채널에 표시된 명령 전체를 보내세요. Discord는 `!link 코드`, Telegram은 `/link 코드`입니다. **채널 확인됨**이 표시되면 채널 ID가 맞는지 보고 **확인**으로 권한을 검사합니다. **저장하면 명령을 보낸 계정에 전체 봇 관리자 권한이 부여됩니다.** 코드를 다른 사람에게 보내지 마세요.
+방 이름을 정하고 사용할 플랫폼을 고릅니다.
+
+- **Discord·Telegram**은 **연결 코드 발급**을 누릅니다. 5분 안에 테스트 채널에 표시된 명령 전체를 보내세요. Discord는 `!link 코드`, Telegram은 `/link 코드`입니다. **채널 확인됨**이 표시되면 채널 ID가 맞는지 보고 **확인**으로 권한을 검사합니다. **저장하면 명령을 보낸 계정에 전체 봇 관리자 권한이 부여됩니다.** 코드를 다른 사람에게 보내지 마세요.
+- **외부 봇 API**는 채팅방마다 다른 별칭을 입력하고 **외부 채널 추가**를 누릅니다. 외부 봇은 참여자 권한만 갖습니다.
 
 수동 연결이나 다른 방장 지정은 **직접 연결·방장 지정**에서 합니다. Discord는 사용자 설정 → 고급 → 개발자 모드를 켜고 서버, 채널, 사용자를 각각 우클릭하여 필요한 ID를 복사할 수 있습니다.
 
@@ -130,6 +142,6 @@ https://discord.com/oauth2/authorize?client_id=APP_ID&scope=bot&permissions=3072
 
 ## 7. 연결 확인과 시작
 
-**연결 테스트**에서 봇, AI, 배포 항목을 확인합니다. PC 로그인 시 자동 시작을 원하면 체크하고 **서버 시작**을 누릅니다. 이때부터 설정한 외부 서비스에 연결하고 상태 공지를 보낼 수 있습니다. **참여 안내 보내기**를 누른 뒤 각 참여자가 직접 **참여**를 누릅니다.
+**연결 테스트**에서 봇, AI, 배포 항목을 확인합니다. 외부 봇은 먼저 **연결 파일 발급**을 누릅니다. PC 로그인 시 자동 시작을 원하면 체크하고 **서버 시작**을 누릅니다. 외부 봇은 서버 시작 후 연결 파일을 읽고 공지를 조회해야 연결이 확인됩니다. **참여 안내 보내기**를 누른 뒤 각 참여자가 직접 **참여**를 누르거나 외부 봇 채널에서 `!agree`를 보냅니다.
 
 첫 메시지를 보내고 대시보드의 수집 개수를 확인하세요. 게임을 미리 만들었다면 첫 유효 수집이 끝날 때 개발이 시작됩니다. 방만 초기화했다면 대화 범위를 고르고 **대화로 시작하기**를 누르세요. 이후 같은 게임에 변경을 요청하고 **업데이트 기록**에서 이전 버전과 변경 내역을 확인하세요. 장애는 [운영 가이드](operations.md)에서 원인별로 확인할 수 있습니다.

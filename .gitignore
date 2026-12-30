@@ -6,6 +6,7 @@
 *.pem
 *.key
 *.secret
+acogb-bridge-*.json
 *.local
 *.test
 *.exe

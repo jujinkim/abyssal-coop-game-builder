@@ -19,6 +19,7 @@
     perform,
     refresh,
     saveSettings,
+    prepareRunner,
     inspect,
     newRoom,
     newProject,
@@ -38,6 +39,8 @@
   import RoomFields from './RoomFields.svelte';
   import Start from './Start.svelte';
   import Connect from './Connect.svelte';
+  import DockerAlert from './DockerAlert.svelte';
+  import BridgeKey from './BridgeKey.svelte';
   const cfg = $derived(ui.config!);
   const set = $derived(cfg.settings);
   const step = $derived(set.step);
@@ -137,8 +140,12 @@
       ),
       async () => {
         await saveSettings();
-        await api('prepare', {});
-        await inspect();
+        try {
+          await prepareRunner();
+        } finally {
+          await inspect();
+          health = null;
+        }
       },
       tr('격리 실행 환경 준비 완료', 'Runner ready'),
     );
@@ -350,11 +357,23 @@
             'Docker runs both CLIs without network access. The host authenticates model requests.',
           )}
         </p>
-        <button class="button" disabled={busy} onclick={prepare}>
-          {#if env?.runner}<Check size={16} />{tr('이미지 다시 준비', 'Prepare again')}{:else}<Download
-              size={16}
-            />{tr('실행 이미지 준비', 'Prepare runner')}{/if}
-        </button>
+        <DockerAlert status={env?.dockerStatus} setup />
+        {#if env?.dockerStatus && !env.engine}
+          <button
+            class="button"
+            disabled={busy}
+            onclick={() => perform(tr('환경 검사 중', 'Checking'), inspect)}
+          >
+            <CheckCheck size={16} />{tr('다시 검사', 'Check again')}
+          </button>
+        {:else}
+          <button class="button" disabled={busy} onclick={prepare}>
+            {#if env?.runner}<Check size={16} />{tr(
+                '이미지 다시 준비',
+                'Prepare again',
+              )}{:else}<Download size={16} />{tr('실행 이미지 준비', 'Prepare runner')}{/if}
+          </button>
+        {/if}
       </div>
     {:else if step === 2}
       <Connect />
@@ -506,10 +525,14 @@
             {tr('채널', 'chats')} · {r.projects.length}
             {tr('게임', 'games')}
           </div>
+          {#each r.links?.filter((l) => l.platform === 'bridge') ?? [] as link (link.channel)}
+            <BridgeKey room={r.id} channel={link.channel} showName />
+          {/each}
         {:else}
           <p>{tr('먼저 방과 프로젝트를 저장하세요.', 'Save a room and project first.')}</p>
         {/each}
       </div>
+      <DockerAlert status={health?.docker ?? env?.dockerStatus} setup />
       <div class="checklist">
         {#each [[tr('봇 연결', 'Bots'), health?.chat], ['AI', health?.agent], [tr('배포', 'Hosting'), health?.deployment]] as item}
           <div class="line">
@@ -541,7 +564,7 @@
       </label>
       <p>
         {tr(
-          '서버를 시작한 후 대시보드에서 참여 안내를 보내세요. 동의 버튼을 누른 사람의 새 대화만 반영합니다.',
+          '서버를 시작한 후 대시보드에서 참여 안내를 보내세요. 참여에 동의한 뒤 보낸 새 대화만 반영합니다.',
           'Start the server, then send the invitation from the dashboard. Only new messages after consent are eligible.',
         )}
       </p>

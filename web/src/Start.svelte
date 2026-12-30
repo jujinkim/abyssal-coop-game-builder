@@ -9,7 +9,7 @@
     Cloud,
     Monitor,
   } from '@lucide/svelte';
-  import { ui, tr, perform, inspect } from './model.svelte';
+  import { ui, tr, perform, inspect, label } from './model.svelte';
   import Sea from './Sea.svelte';
   const env = $derived(ui.environment);
   const rows = $derived([
@@ -33,12 +33,12 @@
     {
       name: 'Docker',
       desc:
-        env?.docker && !env.engine
-          ? tr('Docker Desktop 또는 엔진을 시작하세요.', 'Start Docker Desktop or Docker Engine.')
+        env?.dockerStatus && env.dockerStatus !== 'ok'
+          ? label(env.dockerStatus)
           : tr('AI와 게임을 격리해 실행', 'Isolate agents and games'),
       icon: Box,
-      ok: env?.engine,
-      url: 'https://docs.docker.com/get-started/get-docker/',
+      ok: env?.runner,
+      url: env?.docker ? '' : 'https://docs.docker.com/get-docker/',
     },
     {
       name: 'Wrangler',
@@ -83,7 +83,11 @@
       {:else if row.url}<a class="warn" href={row.url} target="_blank" rel="noreferrer">
           {tr('설치 안내', 'Install')}<ArrowUpRight size={16} />
         </a>
-      {:else}<span class="warn"><CircleAlert size={16} />{tr('미지원', 'Unsupported')}</span>{/if}
+      {:else}<span class="warn">
+          <CircleAlert size={16} />{row.name === 'Docker'
+            ? tr('확인 필요', 'Check required')
+            : tr('미지원', 'Unsupported')}
+        </span>{/if}
     </div>
   {/each}
 </div>

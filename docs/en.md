@@ -25,14 +25,20 @@ Use a [source build](#build-from-source) for these commands. The `v0.1.0-alpha.1
 | `acogb init --local` | Verify the AI and bot credentials, then continue at Cloudflare account setup in the local console. |
 | `acogb init --cancel` | Revoke a pending handoff. Saved keys and cloud resources remain. |
 
-1. Install the dependencies above. Select one agent and one chat platform. Enter credentials only at hidden prompts. Press Enter to keep a stored key. Enter `:local` to continue in the local console.
+1. Install Git and Wrangler for cloud setup. You can connect the room before installing Docker. Select one agent and one chat platform. Enter credentials only at hidden prompts. Press Enter to keep a stored key. Enter `:local` to continue in the local console.
 2. Follow the printed invite link. Discord's application ID is detected from the bot. Grant the bot access to the chosen private channel.
 3. Use an existing Wrangler login, run `wrangler login` in another terminal, or supply a scoped API token. Choose the Cloudflare account if prompted. Enter the OAuth client secret and, for Telegram, the Web Login client ID.
 4. Confirm deployment of the two Workers and D1 database. Charges may apply. Register the exact callback shown, using the settings below. Send the five-minute link command in the target chat yourself and confirm the channel ID.
 5. By default, open the dashboard from any browser and sign in as the account that sent the link command. Only this account with current chat access can finish setup. Choose **Create a game now** or **Set up the room only**. Collection, development and outage notices wait for that choice. Run `init` again to recover a pending link. Keep the daemon running.
 6. Send `!join` on Discord or `/join` on Telegram after setup. Each person must opt in. Credentials and hosting settings are managed on the host. Use `--data DIR` before the command to select an existing data directory.
 
-## Connect one or both platforms
+## Connect an external bot
+
+The current source build includes a [local HTTP API](bridge.md#english) and a [Node.js client](../examples/bridge.mjs) for custom bots, including bots you operate on Slack or KakaoTalk. The bot handles platform access and message delivery. You can start with only an external bot using `acogb bridge init "Team" lounge NEW_FILE.json`. Append a game name to create the first project. For an existing room, run `acogb bridge list` and `acogb bridge link ROOM_ID ALIAS NEW_FILE.json`.
+
+Use one key per chat. The bot must verify each sender and their explicit consent. The host accepts `!join` for instructions, `!agree` for consent, `!leave` for withdrawal and `!vote POLL_ID 1` for the first choice. Only the last vote per sender in each external chat counts. Use the local dashboard for external-only rooms. The external API stops with the host.
+
+## Connect Discord or Telegram
 
 **Discord.** An existing server with a dedicated private text channel works. Use an account allowed to install server apps. In the [Developer Portal](https://discord.com/developers/applications), choose **New Application**, then **Bot → Privileged Gateway Intents → Message Content Intent** and save. Obtain the bot token under **Bot**, enter it only in the local bot token field and choose **Save and verify → Invite bot**. Resetting a token invalidates the old one. Leave the Interactions Endpoint URL blank.
 
@@ -43,7 +49,7 @@ If **Default Install Settings** is hidden, open **Installation → Installation 
 ## Hosting and access
 
 1. Register a `workers.dev` subdomain under Cloudflare **Workers & Pages**. In the wizard, use Wrangler login or a scoped API token with account lookup, Workers Scripts and D1 access. Select the intended account.
-2. Enter the Discord application ID and OAuth2 client secret, or Telegram Web Login credentials from BotFather. Select **Provision Cloudflare** to create or update a D1 database, a dashboard Worker and a separate scheduled monitor. Bot credentials are copied to Worker Secrets. Repeat this after rotating credentials.
+2. Enter the Discord application ID and OAuth2 client secret, or Telegram Web Login credentials from BotFather. Select **Provision Cloudflare** to create or update a D1 database, a dashboard Worker and a separate scheduled monitor. Discord and Telegram credentials are copied to Worker Secrets. Repeat this after rotating those credentials. External bot keys remain local.
 3. Register the exact displayed URL ending in `/api/callback/discord` under **OAuth2 → Redirects** or the Telegram origin and `/api/callback/telegram` URL under **Web Login → Allowed URLs**. Members sign in to the dashboard. The games are public by default.
 4. Create a room. Choose **Pair chat** and send the displayed `!link` or `/link` command in the intended chat within five minutes. **Saving grants the sender bot administrator privileges across rooms.** Use your own account and check the channel before saving. Add an optional room owner by platform and user ID. Create the first game or choose **Set up the room only**.
 5. Run **Test connections**, choose whether to start at sign-in and select **Start server**. The local dashboard can now send an invitation. Select **Join** in chat and post an idea. For a preconfigured project, development begins after the first non-empty collection.
@@ -61,10 +67,27 @@ For a self-hosted game select **Private server + Cloudflare Tunnel**, provide a 
 - Use `!help`, `!status`, `!join` and `!leave` on Discord. Use `/` on Telegram. Withdrawal removes pending contributions. Already published changes remain.
 - Put `[Game Name]` anywhere in a message. Untagged messages go to the default project when everyday conversation is enabled. Unknown tags are rejected. Defaults are 20 minutes, 10 recent messages per user, 500 characters per message and image analysis off. Image analysis extracts color, brightness and aspect only.
 - Owners can use `!create Orchard | One-button controls`, `!pause Orchard`, `!resume Orchard`, `!default Orchard`, `!rules Orchard | Short rounds` and `!settings Orchard | 40 8 300 0 1`. The last five values are minutes, message count, length, everyday chat and image analysis.
-- One vote counts per platform account. The last selection wins for that person. Each job can wait up to 180 seconds across questions. The recommendation resolves silence, delivery errors and tied leaders when applicable.
+- Only the last vote counts per Discord or Telegram account, or per sender in each external chat. Each job can wait up to 180 seconds across questions. The recommendation resolves silence, delivery errors and tied leaders when applicable.
 - Use **Updates → Versions → Restore version** to queue an earlier source revision. Restore rechecks current rules and does not rewind multiplayer data. Local administrators can choose **Game settings → Export ZIP**.
-- The host sends state every 30 seconds. The independent monitor checks every minute and alerts on the first check after 90 seconds without a heartbeat. Intentional stops can trigger alerts.
-- Use `acogb status`, `acogb stop` and `acogb service install|status|remove`. The default data root is `ACOGB` in your OS user configuration directory. Stop the host before backing up the directory, including `master.key`, the database, repositories and game data. Keep it private. Uninstalling the host leaves cloud resources intact.
+- When configured, the host sends dashboard state every 30 seconds. The independent monitor checks every minute and alerts Discord and Telegram on the first check after 90 seconds without a heartbeat. Intentional stops can trigger alerts.
+- You can close the terminal once `open`, `url`, `init` or `bridge init` finishes. Keep it open if running `serve` in the foreground. Use `acogb status`, `acogb stop` and `acogb service install|status|remove`. The default data root is `ACOGB` in your OS user configuration directory. Stop the host before backing up the directory, including `master.key`, the database, repositories and game data. Keep it private. Uninstalling the host leaves cloud resources intact.
+
+### When development is waiting for Docker
+
+Only the host needs Docker. The host checks it at startup and every minute, including while collecting chat for a future game. During handoff, the paired administrator sees the result before any chat notice is sent. After activation, the dashboard and linked chats report new faults, changes in cause and recovery. Unresolved issues appear in collection reports and in `!status` on Discord and external chats or `/status` on Telegram. Failed deliveries are retried per channel.
+
+Run `acogb status` on the host to see the current diagnosis. The local dashboard also has a **Check again** button.
+
+| Diagnosis | Host administrator action |
+| --- | --- |
+| Docker missing | [Install Docker](https://docs.docker.com/get-docker/) or check PATH. Restart ACOGB after PATH changes and update any autostart registration. |
+| Unreachable or timed out | Start Docker Desktop or Docker Engine. Run [`docker info`](https://docs.docker.com/engine/daemon/troubleshoot/) as the account running ACOGB. |
+| Access denied | Verify Docker access for that account. See [Linux permissions](https://docs.docker.com/engine/install/linux-postinstall/). |
+| Linux containers required | Switch to Linux containers and use a Linux runner image. |
+| Runner missing | Click **Prepare runner** in the local dashboard or run `acogb prepare` with the same data directory. Check internet access and disk space if preparation fails. |
+| Custom runner missing | Check the tag under **Server setup → AI agents** and make the selected image available locally. |
+
+`init` attempts to build a missing default image when Docker is available. ACOGB never installs Docker or changes OS permissions. Collection continues under the usual opt-in rules. New jobs wait, interrupted jobs restart from retained input after recovery, and withdrawal removes pending material. Repeated model calls may incur charges.
 
 ## Build from source
 

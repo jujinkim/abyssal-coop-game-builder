@@ -84,6 +84,13 @@ func TestPermissions(t *testing.T) {
 	r := core.Room{ID: core.ID(), Name: "test", Language: "en"}
 	must(t, store.SaveRoom(r))
 	h := NewHandler(store, NewHub("", ""), nil)
+	h.DockerStatus = func() core.DockerStatus { return core.DockerOffline }
+	for _, cmd := range []string{"!status", "/status"} {
+		n, err := h.Commands.Execute(t.Context(), r, core.Viewer, cmd)
+		if err != nil || !strings.Contains(n.Text, "docker info") {
+			t.Fatal("status did not include runner guidance")
+		}
+	}
 	if _, err = h.Commands.Execute(t.Context(), r, core.Participant, "/create x"); err != core.ErrDenied {
 		t.Fatal(err)
 	}
@@ -386,7 +393,24 @@ func TestFirstGameFromCollectedChat(t *testing.T) {
 	if j.ID == 0 {
 		t.Fatal("no first job")
 	}
-	must(t, engine.Run(ctx, j))
+	// Simulate loss of the runner without changing the real Docker daemon
+	// or removing a local image. The selected window must survive intact.
+	sandbox.CustomImage = "acogb-fixture:absent-" + core.ID()
+	if err := engine.Run(ctx, j); err != core.ErrRunnerUnavailable {
+		t.Fatalf("unavailable runner: %v", err)
+	}
+	if next, err := s.Claim(now); err != nil || next.ID != 0 {
+		t.Fatal("first game was retried while blocked")
+	}
+	sandbox.CustomImage = ""
+	must(t, sandbox.Check(ctx))
+	must(t, s.ResumeRunner())
+	resumed, err := s.Claim(now)
+	must(t, err)
+	if resumed.ID != j.ID {
+		t.Fatal("first game input lost")
+	}
+	must(t, engine.Run(ctx, resumed))
 	live, _, err := s.Live(p.ID)
 	must(t, err)
 	if live == "" {

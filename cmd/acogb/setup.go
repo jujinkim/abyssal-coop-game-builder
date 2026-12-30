@@ -48,6 +48,7 @@ func runSetup(ctx context.Context, root string, args []string) error {
 		fmt.Fprintln(os.Stderr, "acogb [--data DIR] init|setup [--lang ko|en] [--start room|game | --local | --cancel]")
 		fmt.Fprintln(os.Stderr, "기본값은 Cloudflare 대시보드입니다. 비밀값은 터미널에서 입력하세요.")
 		fmt.Fprintln(os.Stderr, "The default target is the Cloudflare dashboard. Enter credentials at the prompts.")
+		fmt.Fprintln(os.Stderr, "외부 봇만으로 시작 / Start with a custom bot only: acogb bridge init ROOM_NAME ALIAS NEW_FILE.json [GAME_NAME]")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -277,18 +278,32 @@ func (w *setupWizard) run(local, cancel bool) error {
 	}
 	return err
 }
+func (w *setupWizard) runnerWarning(status core.DockerStatus) {
+	fmt.Fprintln(w.out, "⚠ "+status.Advice(w.lang))
+	w.say("방 연결과 대화 수집은 진행할 수 있습니다. 게임 개발은 Docker가 준비될 때까지 대기합니다.", "You can connect the chat and collect messages. Game development will wait for Docker.")
+}
+
 func (w *setupWizard) setup(local bool) error {
 	w.cfg.Settings.Language = w.lang
-	var env struct{ Git, Docker, Engine, Runner, Wrangler bool }
+	var env struct {
+		Git, Docker, Engine, Runner, Wrangler bool
+		DockerStatus                          core.DockerStatus
+	}
 	if err := w.get("environment", &env); err != nil {
 		return err
 	}
-	if !env.Git || !env.Engine || !env.Wrangler {
+	if !env.Engine || env.DockerStatus == core.CustomRunnerMissing {
+		if env.DockerStatus == "" {
+			env.DockerStatus = core.DockerMissing
+			if env.Docker {
+				env.DockerStatus = core.DockerOffline
+			}
+		}
+		w.runnerWarning(env.DockerStatus)
+	}
+	if !env.Git || !env.Wrangler {
 		if !env.Git {
 			w.say("Git 설치 필요 · https://git-scm.com/downloads", "Install Git · https://git-scm.com/downloads")
-		}
-		if !env.Engine {
-			w.say("Docker 실행 필요 · docker info", "Start Docker · docker info")
 		}
 		if !env.Wrangler {
 			w.say("Wrangler 설치 필요 · npm install -g wrangler@4.177.0", "Install Wrangler · npm install -g wrangler@4.177.0")
@@ -322,10 +337,14 @@ func (w *setupWizard) setup(local bool) error {
 		w.say("AI 키와 모델 목록 조회 권한을 확인하세요.", "Check the API key and model-list access.")
 		return err
 	}
-	if env.Engine && !env.Runner {
+	if env.Engine && !env.Runner && env.DockerStatus != core.CustomRunnerMissing {
 		w.say("Docker 실행 이미지 준비 중…", "Preparing the Docker runner…")
 		if err = w.post("prepare", nil, nil); err != nil {
-			return err
+			if !errors.Is(err, core.ErrSandbox) {
+				return err
+			}
+			w.say("이미지 준비에 실패했습니다. 서버의 인터넷 연결과 디스크 여유 공간을 확인하세요.", "Runner preparation failed. Check the host’s network connection and free disk space.")
+			w.runnerWarning(core.RunnerMissing)
 		}
 	}
 	if err = w.save(2, "", ""); err != nil {
