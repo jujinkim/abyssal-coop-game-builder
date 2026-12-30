@@ -1,0 +1,114 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+# Checks use synthetic data only. Never add accounts, tokens or deployment here.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  WRANGLER_SEND_METRICS: 'false'
+
+jobs:
+  web:
+    name: Web and Workers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.20.0
+          cache: npm
+      - run: npm ci
+      - name: Check formatting
+        run: npm run format && git diff --exit-code
+      - run: npm run build
+      - run: npm run check
+      - name: Check Worker packaging without deploying
+        run: npm run dry-run
+
+  go:
+    name: Go and containers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.20.0
+          cache: npm
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Check formatting and modules
+        run: |
+          test -z "$(gofmt -l cmd internal | tee /dev/stderr)"
+          go mod tidy -diff
+      - run: npm ci
+      - run: npm run build
+      - run: go vet ./...
+      # Packages test in parallel. Build the shared runner image once beforehand.
+      - name: Build the runner image
+        run: go test -race -run TestNetworklessWorkspace ./internal/agent
+        env:
+          ACOGB_CONTAINER_TEST: '1'
+      - name: Test with containers and local Workers
+        run: go test -race -timeout 180s ./...
+        env:
+          ACOGB_CONTAINER_TEST: '1'
+          ACOGB_WORKER_TEST: '1'
+
+  ui:
+    name: Browser
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.20.0
+          cache: npm
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: npm ci
+      - run: npm run build:go
+      - run: npx playwright install --with-deps --only-shell chromium
+      - run: npm run test:ui
+
+  platforms:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.20.0
+          cache: npm
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: npm ci
+      - run: npm run build
+      - run: go test ./...
