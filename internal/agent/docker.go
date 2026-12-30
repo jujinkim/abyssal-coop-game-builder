@@ -314,7 +314,12 @@ func (d *Docker) forward(ctx context.Context, provider string, f frame, w *write
 			break
 		}
 		if e != nil {
-			return core.ErrAgent
+			if ctx.Err() != nil {
+				return core.ErrAgent
+			}
+			// Drop the CLI's connection as well. Ending the response normally
+			// would present a truncated answer as a complete one.
+			return w.send(frame{Kind: "abort", ID: f.ID})
 		}
 	}
 	return w.send(frame{Kind: "end", ID: f.ID})

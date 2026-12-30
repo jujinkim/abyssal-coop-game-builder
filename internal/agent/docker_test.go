@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/jujinkim/abyssal-coop-game-builder/internal/core"
@@ -229,6 +230,38 @@ func TestTemporaryProviderFailures(t *testing.T) {
 		})
 	}
 }
+
+func brokenStream(data string) io.Reader {
+	return io.MultiReader(strings.NewReader(data), iotest.ErrReader(io.ErrUnexpectedEOF))
+}
+
+// Ending a truncated response normally would let the CLI act on half an answer.
+func TestBrokenStreamIsNotPresentedAsComplete(t *testing.T) {
+	d := &Docker{Keys: map[string]string{"claude": "synthetic-api-credential"}, Client: &http.Client{Transport: localAPI(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(brokenStream("event: message_start"))}, nil
+	})}}
+	send := func(ctx context.Context) (string, error) {
+		var out bytes.Buffer
+		err := d.forward(ctx, "claude", frame{ID: 1, Route: "/v1/messages", Data: []byte("{}")}, &writer{encoder: json.NewEncoder(&out)})
+		var kinds []string
+		for line := range strings.Lines(out.String()) {
+			var f frame
+			if json.Unmarshal([]byte(line), &f) != nil {
+				t.Fatal("bad frame")
+			}
+			kinds = append(kinds, f.Kind)
+		}
+		return strings.Join(kinds, " "), err
+	}
+	if kinds, err := send(t.Context()); err != nil || kinds != "head chunk abort" {
+		t.Fatal("the CLI cannot retry", kinds, err)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	stop()
+	if _, err := send(ctx); err != core.ErrAgent {
+		t.Fatal("a cancelled job kept going", err)
+	}
+}
 func TestAdapters(t *testing.T) {
 	for _, name := range []string{"codex", "claude", "extension"} {
 		a := Adapter{Provider: name}
@@ -271,16 +304,18 @@ func TestCLIExecutesEditFromLocalModelStream(t *testing.T) {
 				}
 				var payload strings.Builder
 				event := func(typ, obj string) { fmt.Fprintf(&payload, "event: %s\ndata: %s\n\n", typ, obj) }
-				first := call == 3
+				// Call 3 breaks off after a finished command, before the response
+				// completes. Only the full response in call 4 may run it.
+				first := call <= 4
 				if first && name == "codex" {
 					event("response.created", `{"type":"response.created","response":{"id":"resp_1","object":"response","status":"in_progress","output":[]}}`)
 					event("response.output_item.added", `{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"exec_command","arguments":""}}`)
-					event("response.output_item.done", `{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"exec_command","arguments":"{\"cmd\":\"printf edited > candidate.txt\"}"}}`)
+					event("response.output_item.done", `{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"exec_command","arguments":"{\"cmd\":\"printf edited >> candidate.txt\"}"}}`)
 					event("response.completed", `{"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}}`)
 				} else if first {
 					event("message_start", `{"type":"message_start","message":{"id":"msg_start","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":2,"output_tokens":1}}}`)
 					event("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_demo","name":"Bash","input":{}}}`)
-					event("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"printf edited > candidate.txt\"}"}}`)
+					event("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"printf edited >> candidate.txt\"}"}}`)
 					event("content_block_stop", `{"type":"content_block_stop","index":0}`)
 					event("message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":3}}`)
 					event("message_stop", `{"type":"message_stop"}`)
@@ -298,7 +333,12 @@ func TestCLIExecutesEditFromLocalModelStream(t *testing.T) {
 					event("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":3}}`)
 					event("message_stop", `{"type":"message_stop"}`)
 				}
-				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(payload.String()))}, nil
+				var body io.Reader = strings.NewReader(payload.String())
+				if call == 3 {
+					before, _, _ := strings.Cut(payload.String(), map[string]string{"codex": "event: response.completed", "claude": "event: message_delta"}[name])
+					body = brokenStream(before)
+				}
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(body)}, nil
 			})}
 			a := Adapter{Provider: name, HasKey: true, Sandbox: d}
 			ctx, end := context.WithTimeout(t.Context(), 30*time.Second)
@@ -308,7 +348,7 @@ func TestCLIExecutesEditFromLocalModelStream(t *testing.T) {
 				t.Fatal(res, err)
 			}
 			data, e := os.ReadFile(filepath.Join(dir, "candidate.txt"))
-			if e != nil || strings.TrimSpace(string(data)) != "edited" || calls.Load() < 4 {
+			if e != nil || strings.TrimSpace(string(data)) != "edited" || calls.Load() < 5 {
 				t.Fatal("expected a real CLI file edit", e, calls.Load())
 			}
 		})

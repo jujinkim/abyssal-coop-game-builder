@@ -116,5 +116,6 @@ lines.on('line', (line) => {
     res.writeHead(msg.status, { 'content-type': msg.type, 'cache-control': 'no-cache' });
   else if (msg.kind === 'chunk') res.write(Buffer.from(msg.data, 'base64'));
   else if (msg.kind === 'end') res.end();
+  else if (msg.kind === 'abort') res.destroy();
 });
 lines.on('close', () => process.exit(1));
