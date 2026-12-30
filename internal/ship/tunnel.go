@@ -38,7 +38,10 @@ type origin struct {
 }
 type game struct {
 	dir, states, host, commit string
+	instance, image           string
+	server                    bool // has server.mjs, fixed before going live
 	closed                    bool
+	started, swept            time.Time
 	name                      string
 	life                      context.Context
 	cancel                    context.CancelFunc
@@ -67,7 +70,7 @@ func (t *Tunnel) Deploy(ctx context.Context, r core.Release) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	next := &game{dir: dir, host: r.Project.Host, states: filepath.Join(t.Root, id), commit: r.Commit, rooms: map[string]map[*websocket.Conn]string{}}
+	next := &game{dir: dir, host: r.Project.Host, states: filepath.Join(t.Root, id), commit: r.Commit, instance: t.Instance, image: t.Image, rooms: map[string]map[*websocket.Conn]string{}}
 	ok := false
 	defer func() {
 		if !ok {
@@ -78,7 +81,8 @@ func (t *Tunnel) Deploy(ctx context.Context, r core.Release) (string, error) {
 		return "", err
 	}
 	if _, err = os.Stat(filepath.Join(dir, "server.mjs")); err == nil {
-		if err = next.start(ctx, t.Instance, t.Image); err != nil {
+		next.server = true
+		if err = next.start(ctx); err != nil {
 			return "", err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -152,15 +156,17 @@ func (o *origin) close() {
 		o.live.stop()
 	}
 }
-func (g *game) start(ctx context.Context, instance, image string) error {
+func (g *game) start(ctx context.Context) error {
+	image := g.image
 	if image == "" {
 		image = agent.Image()
 	}
+	g.started = time.Now()
 	life, cancel := context.WithCancel(context.Background())
 	g.cancel = cancel
 	g.life = life
 	g.name = "acogb-game-" + core.ID()
-	args := agent.SandboxArgs(g.dir, g.name, "acogb.job="+instance)
+	args := agent.SandboxArgs(g.dir, g.name, "acogb.job="+g.instance)
 	g.cmd = exec.CommandContext(life, "docker", append(args, "--entrypoint", "node", image, "/opt/acogb/server.mjs")...)
 	var err error
 	if g.in, err = g.cmd.StdinPipe(); err != nil {
@@ -173,21 +179,22 @@ func (g *game) start(ctx context.Context, instance, image string) error {
 	if err = g.cmd.Start(); err != nil {
 		return err
 	}
-	g.lines = make(chan string, 1)
+	lines := make(chan string, 1)
+	g.lines = lines
 	go func() {
-		defer close(g.lines)
+		defer close(lines)
 		defer cancel()
 		scanner := bufio.NewScanner(out)
 		for scanner.Scan() {
 			select {
-			case g.lines <- scanner.Text():
+			case lines <- scanner.Text():
 			case <-life.Done():
 				return
 			}
 		}
 	}()
 	select {
-	case line := <-g.lines:
+	case line := <-lines:
 		if line == "ready" {
 			return nil
 		}
@@ -196,6 +203,45 @@ func (g *game) start(ctx context.Context, instance, image string) error {
 	case <-time.After(10 * time.Second):
 	}
 	return core.ErrDeploy
+}
+
+// halt removes the container. Killing only the Docker client would leave a
+// looping game running on the host.
+func (g *game) halt() {
+	if g.cancel == nil {
+		return
+	}
+	if g.in != nil {
+		g.in.Close()
+	}
+	g.cancel()
+	if g.cmd != nil && g.cmd.Process != nil {
+		_ = g.cmd.Wait()
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		_ = exec.CommandContext(ctx, "docker", "rm", "-f", g.name).Run()
+	}
+	g.cancel = nil
+}
+
+// revive restarts a game server that crashed or was halted. Saved room states
+// survive. A server that keeps failing gets one attempt every 10 seconds.
+func (g *game) revive() error {
+	if g.closed {
+		return core.ErrUnavailable
+	}
+	if !g.server || g.life.Err() == nil {
+		return nil
+	}
+	if time.Since(g.started) < 10*time.Second {
+		return core.ErrUnavailable
+	}
+	g.halt()
+	if err := g.start(context.Background()); err != nil {
+		g.halt()
+		return core.ErrUnavailable
+	}
+	return nil
 }
 func (g *game) stop() {
 	g.mu.Lock()
@@ -209,18 +255,7 @@ func (g *game) stop() {
 			c.Close()
 		}
 	}
-	if g.cancel != nil {
-		if g.in != nil {
-			g.in.Close()
-		}
-		g.cancel()
-		if g.cmd != nil && g.cmd.Process != nil {
-			_ = g.cmd.Wait()
-			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-			defer cancel()
-			_ = exec.CommandContext(ctx, "docker", "rm", "-f", g.name).Run()
-		}
-	}
+	g.halt()
 	os.RemoveAll(g.dir)
 }
 func (g *game) state(room string) json.RawMessage {
@@ -230,13 +265,38 @@ func (g *game) state(room string) json.RawMessage {
 	}
 	return data
 }
+
+// sweep deletes states of rooms nobody has joined or played in for 30 days,
+// at most once a day. The main room also backs POST /api and is always kept.
+func (g *game) sweep(now time.Time) {
+	if now.Sub(g.swept) < 24*time.Hour {
+		return
+	}
+	g.swept = now
+	files, err := os.ReadDir(g.states)
+	if err != nil {
+		return
+	}
+	for _, f := range files {
+		room := strings.TrimSuffix(f.Name(), ".json")
+		info, err := f.Info()
+		if err != nil || !info.Mode().IsRegular() || room == "main" || g.rooms[room] != nil || now.Sub(info.ModTime()) < stateLife {
+			continue
+		}
+		_ = os.Remove(filepath.Join(g.states, f.Name()))
+	}
+}
 func (g *game) invoke(op, room, player string, input []byte) (json.RawMessage, error) {
-	if g.closed || g.in == nil || !json.Valid(input) || len(input) > 8192 {
+	if !g.server || !json.Valid(input) || len(input) > 8192 {
 		return nil, core.ErrInvalid
+	}
+	if err := g.revive(); err != nil {
+		return nil, err
 	}
 	req := map[string]any{"op": op, "input": json.RawMessage(input), "state": g.state(room), "player": player}
 	done := make(chan error, 1)
-	go func() { done <- json.NewEncoder(g.in).Encode(req) }()
+	in := g.in
+	go func() { done <- json.NewEncoder(in).Encode(req) }()
 	limit := time.NewTimer(3 * time.Second)
 	defer limit.Stop()
 	select {
@@ -245,11 +305,14 @@ func (g *game) invoke(op, room, player string, input []byte) (json.RawMessage, e
 			return nil, err
 		}
 	case <-limit.C:
-		g.cancel()
+		g.halt()
 		return nil, core.ErrUnavailable
 	}
 	select {
-	case line := <-g.lines:
+	case line, ok := <-g.lines:
+		if !ok {
+			return nil, core.ErrUnavailable
+		}
 		if len(line) > 65000 || !json.Valid([]byte(line)) {
 			return nil, core.ErrInvalid
 		}
@@ -261,13 +324,16 @@ func (g *game) invoke(op, room, player string, input []byte) (json.RawMessage, e
 			if err := os.Rename(target+".tmp", target); err != nil {
 				return nil, err
 			}
+			g.sweep(time.Now())
 		}
 		return json.RawMessage(line), nil
 	case <-limit.C:
-		g.cancel()
+		g.halt()
 		return nil, core.ErrUnavailable
 	}
 }
+
+const stateLife = 30 * 24 * time.Hour
 
 var sessionID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,48}$`)
 
@@ -285,7 +351,7 @@ func (o *origin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/__acogb/status" {
 		g.mu.Lock()
 		defer g.mu.Unlock()
-		if g.closed || g.cmd != nil && g.life.Err() != nil {
+		if g.revive() != nil {
 			w.WriteHeader(503)
 			return
 		}
@@ -314,7 +380,7 @@ func (o *origin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Write(res)
 		return
 	}
-	if room, ok := strings.CutPrefix(r.URL.Path, "/ws/"); ok && sessionID.MatchString(room) && g.in != nil {
+	if room, ok := strings.CutPrefix(r.URL.Path, "/ws/"); ok && sessionID.MatchString(room) && g.server {
 		g.socket(w, r, room)
 		return
 	}
@@ -342,6 +408,9 @@ func (g *game) socket(w http.ResponseWriter, r *http.Request, room string) {
 	}
 	player := core.ID()
 	g.rooms[room][conn] = player
+	// Joining counts as use, even without input.
+	now := time.Now()
+	_ = os.Chtimes(filepath.Join(g.states, room+".json"), now, now)
 	conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	err = conn.WriteJSON(map[string]any{"state": g.state(room), "you": player})
 	g.mu.Unlock()

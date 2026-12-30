@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -162,6 +163,90 @@ func TestTunnelLoopback(t *testing.T) {
 	must(t, err)
 	if !bytes.Contains(packet, []byte(`"score":3`)) {
 		t.Fatal(string(packet))
+	}
+}
+
+func TestTunnelRecoversFromHangingGame(t *testing.T) {
+	if os.Getenv("ACOGB_CONTAINER_TEST") != "1" {
+		t.Skip("container integration")
+	}
+	g, p, work := source(t)
+	ctx := t.Context()
+	must(t, os.WriteFile(filepath.Join(work, "server.mjs"), []byte("export function api(s,v){ if(v==='loop') for(;;); if(v==='exit') process.exit(1); return {echo:v} }; export function update(s,v){return {score:(s.score||0)+v}}"), 0600))
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	must(t, err)
+	p.Hosting, p.Host, p.Port = core.Tunnel, "test.invalid", ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	hash, err := g.Save(ctx, p.ID, work, "", "ok")
+	must(t, err)
+	tunnel := &Tunnel{Root: t.TempDir(), Source: g, Instance: core.ID()}
+	defer tunnel.Close()
+	rel := core.Release{Project: p, Path: work, Commit: hash}
+	_, err = tunnel.Deploy(ctx, rel)
+	must(t, err)
+	live := tunnel.servers[p.ID].live
+	saved := filepath.Join(live.states, "sea.json")
+	must(t, os.WriteFile(saved, []byte(`{"score":4}`), 0600))
+	call := func(body string) int {
+		res, err := http.Post(fmt.Sprintf("http://127.0.0.1:%d/api", p.Port), "application/json", strings.NewReader(body))
+		must(t, err)
+		res.Body.Close()
+		return res.StatusCode
+	}
+	for _, crash := range []string{`"loop"`, `"exit"`} {
+		if call(crash) == 200 {
+			t.Fatal("crash reported success")
+		}
+		if crash == `"loop"` {
+			out, err := exec.CommandContext(ctx, "docker", "ps", "-q", "--filter", "label=acogb.job="+tunnel.Instance).Output()
+			if err != nil || len(out) != 0 {
+				t.Fatal("looping container still uses the host", err)
+			}
+		}
+		if tunnel.Healthy(ctx, rel) == nil || call("7") == 200 {
+			t.Fatal("restarted without a pause")
+		}
+		live.mu.Lock()
+		live.started = time.Now().Add(-time.Minute)
+		live.mu.Unlock()
+		must(t, tunnel.Healthy(ctx, rel))
+		if call("7") != 200 {
+			t.Fatal("game did not recover")
+		}
+	}
+	if data, err := os.ReadFile(saved); err != nil || string(data) != `{"score":4}` {
+		t.Fatal("room state lost in a restart", err)
+	}
+}
+
+func TestUnusedRoomStatesExpire(t *testing.T) {
+	now := time.Now()
+	g := &game{states: t.TempDir(), rooms: map[string]map[*websocket.Conn]string{"joined": {}}}
+	for room, age := range map[string]time.Duration{"main": 2 * stateLife, "joined": 2 * stateLife, "recent": stateLife - time.Hour, "old": stateLife + time.Hour, "late": stateLife - time.Hour} {
+		file := filepath.Join(g.states, room+".json")
+		must(t, os.WriteFile(file, []byte("{}"), 0600))
+		must(t, os.Chtimes(file, now.Add(-age), now.Add(-age)))
+	}
+	left := func() string {
+		files, err := os.ReadDir(g.states)
+		must(t, err)
+		var names []string
+		for _, f := range files {
+			names = append(names, strings.TrimSuffix(f.Name(), ".json"))
+		}
+		return strings.Join(names, " ")
+	}
+	g.sweep(now)
+	if got := left(); got != "joined late main recent" {
+		t.Fatal("wrong rooms deleted", got)
+	}
+	g.sweep(now.Add(2 * time.Hour))
+	if got := left(); got != "joined late main recent" {
+		t.Fatal("swept more than once a day", got)
+	}
+	g.sweep(now.Add(25 * time.Hour))
+	if got := left(); got != "joined main" {
+		t.Fatal("expired rooms kept", got)
 	}
 }
 
