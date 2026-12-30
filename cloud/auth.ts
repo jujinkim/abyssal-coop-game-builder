@@ -159,7 +159,10 @@ export async function callback(req: Request, env: Env, url: URL, platform: Platf
     return bounce('/?auth=failed');
   }
 }
-export async function member(user: User, room: AccessRoom, bots: Bots) {
+// Rooms in one guild share the same lookups. Keep the map for one request only,
+// so leaving a guild takes effect on the next one.
+export type Lookups = Map<string, Promise<unknown>>;
+export async function member(user: User, room: AccessRoom, bots: Bots, lookups: Lookups) {
   for (const link of room.links || []) {
     if (user.platform !== link.platform || !bots[link.platform]) continue;
     try {
@@ -179,16 +182,21 @@ export async function member(user: User, room: AccessRoom, bots: Bots) {
         )
           return true;
       } else {
-        const options = { headers: { Authorization: 'Bot ' + bots.discord } };
+        const get = <T>(url: string) => {
+          const found =
+            lookups.get(url) ?? json(url, { headers: { Authorization: 'Bot ' + bots.discord } });
+          lookups.set(url, found);
+          return found as Promise<T>;
+        };
         const guildURL = discord + '/guilds/' + link.guild;
         const [me, guild, channel] = await Promise.all([
-          json<{ roles: string[] }>(guildURL + '/members/' + user.id, options),
-          json<Parameters<typeof canRead>[2]>(guildURL, options),
-          json<{
+          get<{ roles: string[] }>(guildURL + '/members/' + user.id),
+          get<Parameters<typeof canRead>[2]>(guildURL),
+          get<{
             guild_id: string;
             type: number;
             permission_overwrites: Parameters<typeof canRead>[3];
-          }>(discord + '/channels/' + link.channel, options),
+          }>(discord + '/channels/' + link.channel),
         ]);
         if (
           channel.guild_id === link.guild &&

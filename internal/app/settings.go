@@ -49,8 +49,11 @@ type Pair struct {
 	actor    string
 }
 type App struct {
-	writes                  sync.Mutex
-	checkMu                 sync.Mutex
+	writes                  sync.Mutex // read-modify-write of saved settings
+	tools                   sync.Mutex // image builds and Wrangler login
+	checkMu                 sync.Mutex // health checks and the account fields
+	accountKey              string
+	accountAt               time.Time
 	dockerAlerts            map[string]core.DockerStatus
 	handoffError            string
 	startErrors             map[string]string

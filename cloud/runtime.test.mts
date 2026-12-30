@@ -22,6 +22,7 @@ test('D1, authenticated heartbeat, OAuth, room actions and independent monitor',
   const key = 'synthetic-role-key';
   const owner = createHmac('sha256', key).update('discord:123').digest('hex');
   const notifications: string[] = [];
+  const lookups: string[] = [];
   let allow = true;
   const { publicKey, privateKey } = await generateKeyPair('RS256');
   const jwk = await exportJWK(publicKey);
@@ -30,6 +31,7 @@ test('D1, authenticated heartbeat, OAuth, room actions and independent monitor',
     audience = '12345';
   const mock = async (req: Request) => {
     const url = new URL(req.url);
+    if (/\/(guilds|channels)\//.test(url.pathname) && req.method === 'GET') lookups.push(url.pathname);
     if (url.host === 'oauth.telegram.org') {
       if (url.pathname === '/.well-known/jwks.json')
         return EdgeResponse.json({ keys: [{ ...jwk, kid: 'fixture', alg: 'RS256' }] });
@@ -133,6 +135,10 @@ test('D1, authenticated heartbeat, OAuth, room actions and independent monitor',
       ],
       health: { chat: 'ok' },
     };
+    const accessRooms = [
+      { id: 'r', links, owners: [owner], language: 'en', interval: 20 },
+      { id: 's', links: [] },
+    ];
     const sync = (token: string, ack: string[] = []) =>
       request('sync', {
         method: 'POST',
@@ -141,10 +147,7 @@ test('D1, authenticated heartbeat, OAuth, room actions and independent monitor',
           snapshot: publicData,
           access: {
             admins: [],
-            rooms: [
-              { id: 'r', links, owners: [owner], language: 'en', interval: 20 },
-              { id: 's', links: [] },
-            ],
+            rooms: accessRooms,
           },
           ack,
         }),
@@ -166,6 +169,19 @@ test('D1, authenticated heartbeat, OAuth, room actions and independent monitor',
       visible.rooms.map((r) => [r.id, r.role]),
       [['r', 2]],
     );
+    publicData.rooms.push({ id: 'q', name: 'Second', projects: [] });
+    accessRooms.push({ id: 'q', links: links.slice(0, 1) });
+    assert.equal((await sync('test-sync')).status, 200);
+    lookups.length = 0;
+    const both = await request('state', { headers: { cookie: session } });
+    assert.deepEqual(
+      ((await both.json()) as { rooms: { id: string }[] }).rooms.map((r) => r.id),
+      ['r', 'q'],
+    );
+    assert.equal(lookups.length, 3, 'rooms in one guild must share provider lookups');
+    publicData.rooms.pop();
+    accessRooms.pop();
+    assert.equal((await sync('test-sync')).status, 200);
     for (const text of ['not-for-display', '123', 'synthetic-credential', 'Private']) {
       assert.equal(JSON.stringify(visible.rooms).includes(text), false);
     }

@@ -1,5 +1,6 @@
 import { account, begin, callback, cookie, equal, member, read } from './auth.ts';
 import { allowedCommand, allowedSetup } from './policy.ts';
+import type { Lookups } from './auth.ts';
 import type { Access, Bots, Login, Snapshot, State, User } from './policy.ts';
 
 const respond = (data: unknown, status = 200) =>
@@ -98,11 +99,16 @@ async function handle(req: Request, env: Env) {
   const bots = JSON.parse(env.BOT_KEYS) as Bots;
   const id = await account(user, env.ACCOUNT_KEY);
   if (access.setupRoom && !access.admins?.includes(id)) return fail(403, 'denied');
+  const lookups: Lookups = new Map();
+  const joined = await Promise.all(
+    access.rooms.map(async (room) => {
+      if (access.setupRoom && room.id !== access.setupRoom) return;
+      const info = snapshot.rooms.find((r) => r.id === room.id);
+      if (info && (await member(user, room, bots, lookups))) return { room, info };
+    }),
+  );
   const visible = [];
-  for (const room of access.rooms) {
-    if (access.setupRoom && room.id !== access.setupRoom) continue;
-    const info = snapshot.rooms.find((r) => r.id === room.id);
-    if (!info || !(await member(user, room, bots))) continue;
+  for (const { room, info } of joined.filter((v) => !!v)) {
     const role = access.admins?.includes(id) ? 3 : room.owners?.includes(id) ? 2 : 0;
     if (info.waiting && role < 2) {
       info.waiting = { since: info.waiting.since, count: info.waiting.count };

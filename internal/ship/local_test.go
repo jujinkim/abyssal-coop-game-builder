@@ -87,6 +87,50 @@ func TestIsolatedGitAndExport(t *testing.T) {
 		}
 	}
 }
+func TestCompactKeepsEveryVersion(t *testing.T) {
+	g, p, work := source(t)
+	ctx := t.Context()
+	must(t, g.Compact(ctx, "unused"))
+	first, err := g.Save(ctx, p.ID, work, "", "First")
+	must(t, err)
+	writeTestGame(t, work, "second")
+	second, err := g.Save(ctx, p.ID, work, first, "Second")
+	must(t, err)
+	must(t, g.SetLive(ctx, p.ID, second))
+	writeTestGame(t, work, "abandoned")
+	abandoned, err := g.Save(ctx, p.ID, work, second, "Never released")
+	must(t, err)
+	loose := func() int {
+		dirs, err := filepath.Glob(filepath.Join(g.Root, p.ID+".git", "objects", "[0-9a-f][0-9a-f]", "*"))
+		must(t, err)
+		return len(dirs)
+	}
+	before := loose()
+	must(t, g.Compact(ctx, p.ID))
+	if loose() != before {
+		t.Fatal("compacted a small repository")
+	}
+	writeTestGame(t, work, "large")
+	for i := range 2000 {
+		must(t, os.WriteFile(filepath.Join(work, "public", strconv.Itoa(i)+".txt"), []byte(strconv.Itoa(i)), 0600))
+	}
+	large, err := g.Save(ctx, p.ID, work, second, "Large")
+	must(t, err)
+	must(t, g.SetLive(ctx, p.ID, large))
+	must(t, g.Compact(ctx, p.ID))
+	if n := loose(); n > 100 {
+		t.Fatal("loose objects remain", n)
+	}
+	for commit, want := range map[string]string{first: "first", second: "second", large: "large", abandoned: "abandoned"} {
+		dir, err := g.Checkout(ctx, p.ID, commit)
+		must(t, err)
+		data, err := os.ReadFile(filepath.Join(dir, "DESIGN.md"))
+		must(t, err)
+		if string(data) != want {
+			t.Fatal("lost a version")
+		}
+	}
+}
 func TestWorkerPackage(t *testing.T) {
 	g, p, work := source(t)
 	bin, err := filepath.Abs("../../node_modules/.bin/wrangler")

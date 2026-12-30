@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jujinkim/abyssal-coop-game-builder/internal/agent"
@@ -87,6 +88,24 @@ func (a *App) agentCheck(ctx context.Context, c Config, name string) error {
 	}
 	return nil
 }
+
+// Wrangler starts a whole Node process. Reuse a successful check for a while,
+// but repeat a failed one every time so a recovery shows up at once.
+func (a *App) accountCheck(ctx context.Context, c Config) bool {
+	key := a.Store.Vault.Hash("account", c.Account, c.Secrets["cloudflare"])
+	if a.accountKey == key && time.Since(a.accountAt) < 10*time.Minute {
+		return true
+	}
+	a.accountKey = ""
+	accounts, err := a.Wrangler(c).Accounts(ctx)
+	if err != nil || !slices.ContainsFunc(accounts, func(v ship.Account) bool { return v.ID == c.Account }) {
+		return false
+	}
+	a.accountKey, a.accountAt = key, time.Now()
+	return true
+}
+
+// Health runs under checkMu.
 func (a *App) Health(ctx context.Context) core.Health {
 	c := a.Config()
 	rooms, err := a.Store.Rooms()
@@ -124,6 +143,10 @@ func (a *App) Health(ctx context.Context) core.Health {
 		h.Deployment = "source"
 	}
 	workers := false
+	// Check games together. A few unresponsive ones must not use up the time
+	// limit and make the later checks fail as well.
+	var games sync.WaitGroup
+	var down atomic.Bool
 	for _, r := range rooms {
 		ps, _ := a.Store.Projects(r.ID)
 		for _, p := range ps {
@@ -131,19 +154,24 @@ func (a *App) Health(ctx context.Context) core.Health {
 				workers = true
 			}
 			commit, url, _ := a.Store.Live(p.ID)
-			if commit != "" && url != "" && ship.CheckURL(ctx, url, commit) != nil {
-				h.Deployment = "unavailable"
+			if commit != "" && url != "" {
+				games.Go(func() {
+					if ship.CheckURL(ctx, url, commit) != nil {
+						down.Store(true)
+					}
+				})
 			}
 		}
+	}
+	games.Wait()
+	if down.Load() {
+		h.Deployment = "unavailable"
 	}
 	if workers {
 		if c.Account == "" {
 			h.Deployment = "unconfigured"
-		} else {
-			accounts, e := a.Wrangler(c).Accounts(ctx)
-			if e != nil || !slices.ContainsFunc(accounts, func(v ship.Account) bool { return v.ID == c.Account }) {
-				h.Deployment = "auth"
-			}
+		} else if !a.accountCheck(ctx, c) {
+			h.Deployment = "auth"
 		}
 	}
 	if c.Dashboard != "" {
@@ -247,6 +275,9 @@ func (a *App) checkHealth(ctx context.Context, manual bool) core.Health {
 	c := a.Config()
 	if !c.Enabled && c.Pending == nil && !manual {
 		return core.Health{}
+	}
+	if manual {
+		a.accountKey = ""
 	}
 	probe, end := context.WithTimeout(ctx, 40*time.Second)
 	defer end()
@@ -442,6 +473,11 @@ func (a *App) work(ctx context.Context, t *ship.Tunnel) {
 					log.Printf("job %d ended (%s)", j.ID, core.Code(err))
 				}
 				a.syncSoon()
+				tidy, end := context.WithTimeout(ctx, 10*time.Minute)
+				defer end()
+				if a.Git(c).Compact(tidy, j.Project) != nil && ctx.Err() == nil {
+					log.Print("game repository compaction failed")
+				}
 			})
 		}
 		if len(cycles) > 0 {

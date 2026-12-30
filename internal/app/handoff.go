@@ -158,7 +158,11 @@ func (a *App) acceptCommands(sent Config, commands []remoteAction) []string {
 	if len(commands) == 0 {
 		return nil
 	}
-	a.writes.Lock()
+	// Setting up the cloud can hold this lock for minutes. Keep the heartbeat
+	// going: the dashboard repeats unacknowledged commands at the next sync.
+	if !a.writes.TryLock() {
+		return nil
+	}
 	defer a.writes.Unlock()
 	c := a.Config()
 	var ack []string

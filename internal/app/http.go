@@ -100,8 +100,17 @@ func (t *Local) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" {
 		result, err = t.get(r)
 	} else {
-		t.App.writes.Lock()
-		defer t.App.writes.Unlock()
+		switch path {
+		case "/api/agent", "/api/link", "/api/accounts", "/api/check", "/api/invite":
+			// Slow checks that save no settings.
+		case "/api/prepare", "/api/login":
+			// These can take minutes. Settings and shutdown must stay usable.
+			t.App.tools.Lock()
+			defer t.App.tools.Unlock()
+		default:
+			t.App.writes.Lock()
+			defer t.App.writes.Unlock()
+		}
 		result, err = t.post(r)
 	}
 	if err != nil {

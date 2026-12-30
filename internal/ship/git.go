@@ -161,7 +161,6 @@ func (g Git) Save(ctx context.Context, id, dir, parent, summary string) (string,
 	}
 	commit := strings.TrimSpace(string(b))
 	// Leave the candidate unreferenced until its public endpoint is healthy.
-	// Normal Git garbage collection can prune abandoned candidates.
 	if !revision.MatchString(commit) {
 		return "", core.ErrSource
 	}
@@ -181,6 +180,20 @@ func (g Git) SetLive(ctx context.Context, id, commit string) error {
 	return nil
 }
 
+// Compact packs a game's repository once about 1,000 loose objects pile up.
+// Never prune: any released version can be restored later.
+func (g Git) Compact(ctx context.Context, id string) error {
+	if !core.ValidID.MatchString(id) {
+		return core.ErrInvalid
+	}
+	if _, err := os.Stat(filepath.Join(g.Root, id+".git", "HEAD")); os.IsNotExist(err) {
+		return nil
+	}
+	if g.git(ctx, id, "-c", "gc.auto=1000", "-c", "gc.autoDetach=false", "-c", "gc.pruneExpire=never", "gc", "--auto", "--quiet").Run() != nil {
+		return core.ErrSource
+	}
+	return nil
+}
 func (g Git) Export(ctx context.Context, id, commit string, out io.Writer) error {
 	if !core.ValidID.MatchString(id) || !revision.MatchString(commit) {
 		return core.ErrInvalid
