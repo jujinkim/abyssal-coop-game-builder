@@ -92,4 +92,4 @@ Run `acogb status` on the host to see the current diagnosis. The local dashboard
 
 ## Build from source
 
-Use Go 1.26.12 and Node.js 22.20 with npm. Run `npm ci`, `npm run build:go`, `npm run check` and `go test ./...`. See [verification](verification.md) for opt-in container, browser and Worker tests. The [MIT license](../LICENSE) covers ACOGB. Game licenses and repository visibility are separate decisions.
+Use Go 1.26.12 and Node.js 22.20 with npm. Run `npm ci`, `npm run build:go`, `npm run check` and `go test ./...`. See [verification](verification.md) for opt-in container, browser and Worker tests. [GitHub Actions](../.github/workflows/ci.yml) runs them on every push and pull request, plus the default Go tests on macOS and Windows, without real accounts or secrets. The [MIT license](../LICENSE) covers ACOGB. Game licenses and repository visibility are separate decisions.

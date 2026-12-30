@@ -45,6 +45,8 @@ npx playwright install chromium
 npm run test:ui
 ```
 
+푸시와 풀 리퀘스트마다 [GitHub Actions](../.github/workflows/ci.yml)가 반복·실시간 테스트를 제외한 위 검사를 실행합니다. 컨테이너와 브라우저 검사는 Linux에서, 기본 Go 테스트는 macOS와 Windows에서도 실행합니다. 실계정과 비밀값은 사용하지 않습니다.
+
 외부 봇만 빠르게 확인하려면 `go test ./... -run Bridge`를 실행하세요. `npm run test:ui`는 모바일 화면에서 연결 파일을 발급한 뒤 Node.js 예제로 참여·철회, 키 교체, 공지 전송 실패 후 재수신까지 확인합니다.
 
 이미 Chromium이 있으면 `CHROMIUM_PATH`를 실행 파일 경로로 지정해 사용할 수 있습니다. Docker, Worker, 반복·실시간 테스트는 해당 환경 변수가 없으면 건너뜁니다. Go race 검사는 지원하는 호스트와 C 컴파일러가 필요합니다.
