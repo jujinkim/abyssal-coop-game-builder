@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +43,7 @@ type Docker struct {
 	Client   *http.Client
 	// Custom images are local administrator choices for process plugins.
 	CustomImage string
+	backoff     time.Duration // first pause after a rate limit without Retry-After
 }
 
 func (d *Docker) Image() string {
@@ -188,6 +190,39 @@ type writer struct {
 }
 
 func (w *writer) send(v frame) error { w.mu.Lock(); defer w.mu.Unlock(); return w.encoder.Encode(v) }
+
+// overloaded is Anthropic's status for a temporary lack of capacity.
+const overloaded = 529
+
+// limited reports how long to wait out a rate limit. The CLIs give up on these
+// at once or within seconds, so the host retries them itself. An exhausted
+// quota or a long lockout does not clear in time to save the job.
+func limited(res *http.Response, wait time.Duration) (time.Duration, bool) {
+	body, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
+	res.Body.Close()
+	if bytes.Contains(body, []byte("insufficient_quota")) {
+		return 0, false
+	}
+	if seconds, err := strconv.Atoi(res.Header.Get("Retry-After")); err == nil && seconds >= 0 {
+		wait = time.Duration(min(seconds, 3600)) * time.Second
+	}
+	return wait, wait <= 2*time.Minute
+}
+
+// busy hands other temporary failures to the CLI, which retries them itself.
+// The provider's own message may name an account, so only the status is passed.
+func (w *writer) busy(id, status int) error {
+	for _, f := range []frame{
+		{Kind: "head", ID: id, Status: status, Type: "application/json"},
+		{Kind: "chunk", ID: id, Data: []byte(`{"type":"error","error":{"type":"api_error","message":"Temporarily unavailable"}}`)},
+		{Kind: "end", ID: id},
+	} {
+		if w.send(f) != nil {
+			return core.ErrAgent
+		}
+	}
+	return nil
+}
 func (d *Docker) forward(ctx context.Context, provider string, f frame, w *writer) error {
 	var origin string
 	switch {
@@ -205,49 +240,73 @@ func (d *Docker) forward(ctx context.Context, provider string, f frame, w *write
 	if key == "" {
 		return core.ErrAuth
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", origin+f.Route, bytes.NewReader(f.Data))
-	if err != nil {
-		return core.ErrAgent
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if provider == "codex" {
-		req.Header.Set("Authorization", "Bearer "+key)
-		req.Header.Set("Accept", "text/event-stream")
-	} else {
-		req.Header.Set("x-api-key", key)
-		req.Header.Set("anthropic-version", "2023-06-01")
-		if f.Beta != "" {
-			req.Header.Set("anthropic-beta", f.Beta)
-		}
-	}
 	client := http.Client{Timeout: 10 * time.Minute}
 	if d.Client != nil {
 		client = *d.Client
 	}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	res, err := client.Do(req)
-	if err != nil {
-		return core.ErrAgent
+	wait := d.backoff
+	if wait <= 0 {
+		wait = 5 * time.Second
+	}
+	var res *http.Response
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, "POST", origin+f.Route, bytes.NewReader(f.Data))
+		if err != nil {
+			return core.ErrAgent
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if provider == "codex" {
+			req.Header.Set("Authorization", "Bearer "+key)
+			req.Header.Set("Accept", "text/event-stream")
+		} else {
+			req.Header.Set("x-api-key", key)
+			req.Header.Set("anthropic-version", "2023-06-01")
+			if f.Beta != "" {
+				req.Header.Set("anthropic-beta", f.Beta)
+			}
+		}
+		res, err = client.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return core.ErrAgent
+			}
+			return w.busy(f.ID, http.StatusServiceUnavailable)
+		}
+		if res.StatusCode != http.StatusTooManyRequests && res.StatusCode != overloaded {
+			break
+		}
+		delay, ok := limited(res, wait<<attempt)
+		if !ok || attempt == 4 {
+			return core.ErrAgent
+		}
+		select {
+		case <-ctx.Done():
+			return core.ErrAgent
+		case <-time.After(delay):
+		}
 	}
 	defer res.Body.Close()
-	if res.StatusCode == 401 || res.StatusCode == 403 {
+	switch code := res.StatusCode; {
+	case code == 401 || code == 403:
 		return core.ErrAuth
-	}
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
+	case code == http.StatusRequestTimeout || code >= 500 && code < 600:
+		return w.busy(f.ID, code)
+	case code < 200 || code >= 300:
 		return core.ErrAgent
 	}
 	typ := "application/json"
 	if strings.HasPrefix(res.Header.Get("Content-Type"), "text/event-stream") {
 		typ = "text/event-stream"
 	}
-	if err = w.send(frame{Kind: "head", ID: f.ID, Status: res.StatusCode, Type: typ}); err != nil {
+	if err := w.send(frame{Kind: "head", ID: f.ID, Status: res.StatusCode, Type: typ}); err != nil {
 		return core.ErrAgent
 	}
 	buf := make([]byte, 32<<10)
 	for {
 		n, e := res.Body.Read(buf)
 		if n > 0 {
-			if err = w.send(frame{Kind: "chunk", ID: f.ID, Data: buf[:n]}); err != nil {
+			if err := w.send(frame{Kind: "chunk", ID: f.ID, Data: buf[:n]}); err != nil {
 				return core.ErrAgent
 			}
 		}

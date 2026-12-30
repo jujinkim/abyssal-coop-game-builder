@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -171,6 +172,63 @@ func TestCLIProxyAuthBoundary(t *testing.T) {
 		})
 	}
 }
+
+// Neither CLI survives a rate limit by itself: Codex gives up at once. The host
+// waits it out, while other temporary failures reach the CLI's own retry.
+func TestTemporaryProviderFailures(t *testing.T) {
+	const private = "org-private-fixture"
+	for _, tc := range []struct {
+		name       string
+		status     []int
+		after      string
+		body       string
+		calls      int
+		want       error
+		wantStatus int
+	}{
+		{"rate limit clears", []int{429, 529, 200}, "", private, 3, nil, 200},
+		{"provider names the delay", []int{429, 200}, "0", private, 2, nil, 200},
+		{"rate limit persists", []int{429}, "", private, 5, core.ErrAgent, 0},
+		{"long lockout", []int{429}, "3600", private, 1, core.ErrAgent, 0},
+		{"overflowing delay", []int{429}, "9999999999999", private, 1, core.ErrAgent, 0},
+		{"no credit left", []int{429}, "", `{"error":{"code":"insufficient_quota"}}`, 1, core.ErrAgent, 0},
+		{"server error", []int{500}, "", private, 1, nil, 500},
+		{"connection lost", []int{0}, "", "", 1, nil, 503},
+		{"bad request", []int{400}, "", private, 1, core.ErrAgent, 0},
+		{"wrong key", []int{403}, "", private, 1, core.ErrAuth, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			d := &Docker{backoff: time.Millisecond, Keys: map[string]string{"codex": "synthetic-api-credential"}, Client: &http.Client{Transport: localAPI(func(r *http.Request) (*http.Response, error) {
+				if data, _ := io.ReadAll(r.Body); string(data) != "{}" {
+					t.Error("retry lost the request body")
+				}
+				status := tc.status[min(calls, len(tc.status)-1)]
+				calls++
+				if status == 0 {
+					return nil, io.ErrUnexpectedEOF
+				}
+				return &http.Response{StatusCode: status, Header: http.Header{"Retry-After": {tc.after}}, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})}}
+			var out bytes.Buffer
+			err := d.forward(t.Context(), "codex", frame{ID: 1, Route: "/v1/responses", Data: []byte("{}")}, &writer{encoder: json.NewEncoder(&out)})
+			if !errors.Is(err, tc.want) || calls != tc.calls {
+				t.Fatal(err, calls)
+			}
+			var head frame
+			_ = json.NewDecoder(&out).Decode(&head)
+			if head.Status != tc.wantStatus {
+				t.Fatal("wrong status relayed", head.Status)
+			}
+			for line := range strings.Lines(out.String()) {
+				var f frame
+				if json.Unmarshal([]byte(line), &f) != nil || tc.wantStatus != 200 && bytes.Contains(f.Data, []byte(private)) {
+					t.Fatal("provider error text relayed")
+				}
+			}
+		})
+	}
+}
 func TestAdapters(t *testing.T) {
 	for _, name := range []string{"codex", "claude", "extension"} {
 		a := Adapter{Provider: name}
@@ -205,9 +263,15 @@ func TestCLIExecutesEditFromLocalModelStream(t *testing.T) {
 			d, dir := dockerFixture(t)
 			var calls atomic.Int32
 			d.Client = &http.Client{Transport: localAPI(func(r *http.Request) (*http.Response, error) {
+				// A rate limit and a server error first. The job must survive both.
+				call := calls.Add(1)
+				if call <= 2 {
+					status := map[int32]int{1: 429, 2: 500}[call]
+					return &http.Response{StatusCode: status, Header: http.Header{"Retry-After": {"0"}}, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+				}
 				var payload strings.Builder
 				event := func(typ, obj string) { fmt.Fprintf(&payload, "event: %s\ndata: %s\n\n", typ, obj) }
-				first := calls.Add(1) == 1
+				first := call == 3
 				if first && name == "codex" {
 					event("response.created", `{"type":"response.created","response":{"id":"resp_1","object":"response","status":"in_progress","output":[]}}`)
 					event("response.output_item.added", `{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"exec_command","arguments":""}}`)
@@ -244,7 +308,7 @@ func TestCLIExecutesEditFromLocalModelStream(t *testing.T) {
 				t.Fatal(res, err)
 			}
 			data, e := os.ReadFile(filepath.Join(dir, "candidate.txt"))
-			if e != nil || strings.TrimSpace(string(data)) != "edited" || calls.Load() < 2 {
+			if e != nil || strings.TrimSpace(string(data)) != "edited" || calls.Load() < 4 {
 				t.Fatal("expected a real CLI file edit", e, calls.Load())
 			}
 		})
