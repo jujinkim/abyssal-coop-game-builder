@@ -34,3 +34,39 @@ test('management is scoped to the selected room and never chooses a host', () =>
   assert.equal(allowedCommand({ ...action, project: 'other' }, r), false);
   assert.equal(allowedCommand({ ...action, kind: 'admin' }, r), false);
 });
+
+test('first game from collected chat permits only an explicit bounded selection', () => {
+  const room = { id: 'r', projects: [], waiting: { count: 10, since: 100 } };
+  const start = { kind: 'start-game', room: 'r', value: 'Ocean', settings: { rules: '' } };
+  for (const window of [
+    { unit: 'all' },
+    { unit: 'new' },
+    { unit: 'hours', amount: 24 },
+    { unit: 'days', amount: 7 },
+  ]) {
+    assert.equal(allowedCommand({ ...start, window }, room), true);
+  }
+  for (const window of [
+    null,
+    {},
+    { unit: 'all', amount: 5 },
+    { unit: 'hours', amount: -1 },
+    { unit: 'hours', amount: 0 },
+    { unit: 'days', amount: 1.2 },
+    { unit: 'days', amount: '12' },
+    { unit: 'months', amount: 1 },
+    { unit: 'all', project: 'other' },
+  ]) {
+    assert.equal(allowedCommand({ ...start, window }, room), false);
+  }
+  const window = { unit: 'all' };
+  for (const extra of [
+    { value: 'bad/name' },
+    { settings: { rules: '', agent: 'claude' } },
+    { settings: { rules: '', hosting: 'tunnel' } },
+    { room: 'elsewhere' },
+    { actor: 'another-user' },
+  ]) {
+    assert.equal(allowedCommand({ ...start, window, ...extra }, room), false);
+  }
+});

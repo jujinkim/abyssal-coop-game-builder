@@ -34,6 +34,7 @@
   import Secret from './Secret.svelte';
   import AgentFields from './AgentFields.svelte';
   import ProjectFields from './ProjectFields.svelte';
+  import StartMode from './StartMode.svelte';
   import RoomFields from './RoomFields.svelte';
   import Start from './Start.svelte';
   import Connect from './Connect.svelte';
@@ -59,6 +60,7 @@
   let accounts = $state<{ id: string; name: string }[]>([]);
   let health = $state<Health | null>(null);
   let autostart = $state(false);
+  let later = $state(false);
   let adminPlatform = $state<Platform>('discord'),
     adminID = $state('');
   function assignAdmin(grant: boolean) {
@@ -78,13 +80,17 @@
   }
   let existing = $derived(ui.state?.rooms.find((r) => r.id === room.id));
   let canStart = $derived(
-    !!ui.state?.rooms.length && ui.state.rooms.every((r) => r.default && r.links?.length),
+    !!ui.state?.rooms.length &&
+      ui.state.rooms.every(
+        (r) => (r.default || r.waiting || (later && r.id === room.id)) && r.links?.length,
+      ),
   );
   const busy = $derived(!!ui.busy);
   onMount(() => {
     const r = ui.state?.rooms.find((r) => r.id === ui.selectedRoom);
     if (r) {
       room = roomInput(r);
+      later = !!r.waiting || (!r.default && set.step === 6);
       const p = r.projects.find((p) => p.id === ui.selectedProject) ?? r.projects[0];
       if (p) project = projectInput(p);
     }
@@ -96,7 +102,7 @@
     pairCodes = {};
     clearOwners = false;
     ui.selectedRoom = room.id;
-    if (project.name.trim()) {
+    if (!later && project.name.trim()) {
       project.room = room.id;
       project = await api<Project>('project', project);
       ui.selectedProject = project.id;
@@ -107,7 +113,8 @@
   function goto(target: number) {
     void perform(tr('설정 저장 중', 'Saving settings'), async () => {
       if (step === 5 && target === 6) {
-        if (!room.name.trim() || !project.name.trim() || !room.links?.length) throw Error('invalid');
+        if (!room.name.trim() || (!later && !project.name.trim()) || !room.links?.length)
+          throw Error('invalid');
         await saveRoom();
       }
       const old = set.step;
@@ -171,7 +178,7 @@
       async () => {
         await saveSettings();
         if (autostart && !env?.autostart) await api('service', { action: 'install' });
-        await api('enable', { enabled: true });
+        await api('enable', { enabled: true, waitingRoom: later ? room.id : undefined });
         ui.config = await api<Config>('config');
         await refresh();
         ui.setup = false;
@@ -468,14 +475,29 @@
       <RoomFields bind:room bind:pairCodes bind:owner bind:ownerPlatform bind:clearOwners />
       <div class="section">
         <h2>{tr('게임 프로젝트', 'Game project')}</h2>
-        <ProjectFields bind:project creating />
+        {#if existing?.waiting}
+          <p>
+            {tr(
+              '대시보드에서 수집 기간을 고르고 게임을 시작하세요.',
+              'Choose a time range on the dashboard to start your game.',
+            )}
+          </p>
+        {:else}
+          {#if !existing?.default}<StartMode bind:later />{/if}
+          {#if !later}<ProjectFields bind:project creating />{/if}
+        {/if}
       </div>
     {:else}
       <p>
-        {tr(
-          '게임은 참여자가 보낸 첫 메시지를 수집한 뒤 만들어집니다.',
-          'The first game is created after the first collection with an opted-in message.',
-        )}
+        {later
+          ? tr(
+              '방만 초기화합니다. 참여 후 보낸 대화를 모으고 대시보드에서 게임을 시작할 때까지 개발을 보류합니다.',
+              'Collect new chat after opt-in. Development waits until you start the game from the dashboard.',
+            )
+          : tr(
+              '게임은 참여자가 보낸 첫 메시지를 수집한 뒤 만들어집니다.',
+              'The first game is created after the first collection with an opted-in message.',
+            )}
       </p>
       <div class="section">
         {#each ui.state?.rooms ?? [] as r}

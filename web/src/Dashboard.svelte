@@ -20,6 +20,7 @@
   import { ui, tr, api, perform, clock, date, label, sendAction, type Job } from './model.svelte';
   import Sea from './Sea.svelte';
   import Manage from './Manage.svelte';
+  import WaitingRoom from './WaitingRoom.svelte';
   const snapshot = $derived(ui.state!);
   const room = $derived(snapshot.rooms.find((r) => r.id === ui.selectedRoom));
   const game = $derived(room?.projects.find((p) => p.id === ui.selectedProject));
@@ -109,28 +110,34 @@
           <Plus size={16} />{tr('새 방', 'New room')}
         </button>{/if}
     </div>
-    <nav class="projects" aria-label={tr('게임 프로젝트', 'Projects')}>
-      {#each room.projects as p}
-        <button
-          class={{ chosen: p.id === game?.id }}
-          aria-current={p.id === game?.id ? 'page' : undefined}
-          onclick={() => select(p.id)}
-        >
-          {#if p.id === room.default}<Star
-              size={13}
-              fill="currentColor"
-            />{/if}{p.name}{#if p.paused}<span>Ⅱ</span>{/if}
-        </button>
-      {/each}
-      {#if owner}<button class="bare" onclick={() => (manage = 'create')}>
-          <Plus size={16} />{tr('새 게임', 'New game')}
-        </button>{/if}
-    </nav>
+    {#if !room.waiting}
+      <nav class="projects" aria-label={tr('게임 프로젝트', 'Projects')}>
+        {#each room.projects as p}
+          <button
+            class={{ chosen: p.id === game?.id }}
+            aria-current={p.id === game?.id ? 'page' : undefined}
+            onclick={() => select(p.id)}
+          >
+            {#if p.id === room.default}<Star
+                size={13}
+                fill="currentColor"
+              />{/if}{p.name}{#if p.paused}<span>Ⅱ</span>{/if}
+          </button>
+        {/each}
+        {#if owner}<button class="bare" onclick={() => (manage = 'create')}>
+            <Plus size={16} />{tr('새 게임', 'New game')}
+          </button>{/if}
+      </nav>
+    {/if}
     {#if !snapshot.online}<p class="hint warn">
         {tr('서버가 응답하지 않거나 중지되어 있습니다.', 'Server stopped or unavailable.')}
         {date(snapshot.seen)}
       </p>{/if}
-    {#if game}
+    {#if room.waiting}
+      {#key room.id}
+        <WaitingRoom room={room.id} waiting={room.waiting} {owner} />
+      {/key}
+    {:else if game}
       <div class="gameGrid">
         <section>
           <div class="preview">

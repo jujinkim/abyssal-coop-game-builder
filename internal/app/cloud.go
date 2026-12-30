@@ -26,6 +26,34 @@ type accessRoom struct {
 }
 
 func (a *App) cloudBody(c Config, ack []string) ([]byte, error) {
+	if c.Revoke != "" {
+		return json.Marshal(map[string]any{
+			"snapshot": map[string]any{"rooms": []core.RoomStatus{}, "health": core.Health{}},
+			"access":   map[string]any{"rooms": []accessRoom{}, "admins": []string{}},
+			"ack":      []string{"first-" + c.Revoke},
+		})
+	}
+	if ack == nil {
+		ack = []string{}
+	}
+	if h := c.Pending; h != nil {
+		// No room or project exists yet. Send only the data needed to check
+		// membership, authorize the paired admin and render the first form.
+		a.mu.RLock()
+		issue := a.handoffError
+		a.mu.RUnlock()
+		name := "Discord"
+		if h.Link.Platform == core.Telegram {
+			name = "Telegram"
+		}
+		preview := core.RoomStatus{Room: core.Room{ID: h.Room, Language: c.Language, Name: name}, Projects: []core.Status{}}
+		route := accessRoom{ID: h.Room, Language: c.Language, Links: []core.Link{h.Link}}
+		return json.Marshal(map[string]any{
+			"snapshot": map[string]any{"rooms": []core.RoomStatus{preview}, "health": core.Health{}},
+			"access":   map[string]any{"rooms": []accessRoom{route}, "admins": []string{h.Actor}, "setupRoom": h.Room, "setupError": issue},
+			"ack":      ack,
+		})
+	}
 	snapshots, err := a.Store.Snapshot(true)
 	if err != nil {
 		return nil, err
@@ -45,13 +73,15 @@ func (a *App) cloudBody(c Config, ack []string) ([]byte, error) {
 		}
 		routes = append(routes, accessRoom{r.ID, r.Language, r.Owners, r.Links, interval})
 		snapshots[i].Role = core.Viewer
+		if rs.Waiting != nil {
+			a.mu.RLock()
+			rs.Waiting.Error = a.startErrors[rs.ID]
+			a.mu.RUnlock()
+		}
 	}
 	a.mu.RLock()
 	health := a.health
 	a.mu.RUnlock()
-	if ack == nil {
-		ack = []string{}
-	}
 	// Keep the heartbeat deliverable even after years of development: drop
 	// older timeline detail first. Full Git and job history remain local.
 	for keep := 30; keep > 0; keep /= 2 {
@@ -94,25 +124,27 @@ func (a *App) syncCloud(ctx context.Context, c Config, ack []string) ([]string, 
 	}
 	defer resp.Body.Close()
 	var commands struct {
-		Actions []core.Action `json:"actions"`
+		Actions []remoteAction `json:"actions"`
 	}
 	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&commands) != nil {
 		return ack, core.ErrUnavailable
 	}
-	a.mu.Lock()
-	a.lastSync = time.Now().Unix()
-	a.mu.Unlock()
-	ack = nil
-	for _, v := range commands.Actions {
-		if v.ID == "" || !core.ValidID.MatchString(v.ID) {
-			continue
+	if c.Revoke != "" {
+		a.writes.Lock()
+		defer a.writes.Unlock()
+		current := a.Config()
+		if current.Revoke == c.Revoke && current.Dashboard == c.Dashboard {
+			current.Revoke = ""
+			return nil, a.persist(current)
 		}
-		if !core.HasSecret([]byte(v.Value), a.Deny(c)) {
-			_ = a.Store.Apply(core.Owner, v, time.Now())
-		}
-		ack = append(ack, v.ID)
+		return nil, nil
 	}
-	return ack, nil
+	a.mu.Lock()
+	if a.cfg.Dashboard == c.Dashboard && (a.cfg.Pending == nil && c.Pending == nil || a.cfg.Pending != nil && c.Pending != nil && a.cfg.Pending.Room == c.Pending.Room) {
+		a.lastSync = time.Now().Unix()
+	}
+	a.mu.Unlock()
+	return a.acceptCommands(c, commands.Actions), nil
 }
 func (a *App) syncLoop(ctx context.Context) {
 	tick := time.NewTicker(30 * time.Second)
@@ -120,7 +152,7 @@ func (a *App) syncLoop(ctx context.Context) {
 	var ack []string
 	for {
 		c := a.Config()
-		if c.Enabled && c.Dashboard != "" {
+		if (c.Enabled || c.Pending != nil || c.Revoke != "") && c.Dashboard != "" {
 			ack, _ = a.syncCloud(ctx, c, ack)
 		}
 		select {

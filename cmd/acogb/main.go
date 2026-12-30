@@ -49,26 +49,57 @@ func load(root string) (session, error) {
 	return s, nil
 }
 func (s session) call(ctx context.Context, path string) error {
-	method := "GET"
+	check, end := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer end()
 	if path == "shutdown" {
-		method = "POST"
+		return s.request(check, path, struct{}{}, nil)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://"+s.Host+"/api/"+path, bytes.NewBufferString("{}"))
+	return s.request(check, path, nil, nil)
+}
+
+// Use the running daemon's authenticated local API. The CLI never opens a
+// second database writer or reads back saved credentials.
+func (s session) request(ctx context.Context, path string, input, output any) error {
+	method := "GET"
+	var body io.Reader
+	if input != nil {
+		method = "POST"
+		data, err := json.Marshal(input)
+		if err != nil {
+			return core.ErrInvalid
+		}
+		body = bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, "http://"+s.Host+"/api/"+path, body)
 	if err != nil {
-		return err
+		return core.ErrInvalid
 	}
 	req.AddCookie(&http.Cookie{Name: "acogb", Value: s.Token})
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Origin", "http://"+s.Host)
-	client := http.Client{Timeout: 1500 * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := http.Client{Timeout: 13 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return core.ErrUnavailable
 	}
 	defer resp.Body.Close()
-	io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode != http.StatusOK {
+		var e struct{ Error string }
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&e)
+		for _, kind := range []error{core.ErrAuth, core.ErrInvalid, core.ErrExpired, core.ErrChanged, core.ErrSource, core.ErrSandbox, core.ErrUnavailable, core.ErrDeploy} {
+			if e.Error == core.Code(kind) {
+				return kind
+			}
+		}
 		return core.ErrDenied
+	}
+	if output == nil {
+		_, err = io.Copy(io.Discard, resp.Body)
+	} else {
+		err = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(output)
+	}
+	if err != nil {
+		return core.ErrUnavailable
 	}
 	return nil
 }
@@ -136,17 +167,17 @@ func serve(ctx context.Context, root string) error {
 	log.Print("stopped")
 	return err
 }
-func openUI(ctx context.Context, root string, printOnly bool) error {
+func ensureDaemon(ctx context.Context, root string) (session, error) {
 	s, err := load(root)
 	if err != nil || s.call(ctx, "config") != nil {
 		exe, err := os.Executable()
 		if err != nil {
-			return err
+			return session{}, err
 		}
 		cmd := exec.Command(exe, "--data", root, "serve")
 		detach(cmd)
 		if err = cmd.Start(); err != nil {
-			return err
+			return session{}, err
 		}
 		_ = cmd.Process.Release()
 		deadline := time.Now().Add(25 * time.Second)
@@ -156,14 +187,21 @@ func openUI(ctx context.Context, root string, printOnly bool) error {
 				break
 			}
 			if time.Now().After(deadline) {
-				return core.ErrUnavailable
+				return session{}, core.ErrUnavailable
 			}
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
+				return session{}, ctx.Err()
 			case <-time.After(160 * time.Millisecond):
 			}
 		}
+	}
+	return s, nil
+}
+func openUI(ctx context.Context, root string, printOnly bool) error {
+	s, err := ensureDaemon(ctx, root)
+	if err != nil {
+		return err
 	}
 	if printOnly || browser(s.URL()) != nil {
 		fmt.Println(s.URL())
@@ -177,7 +215,7 @@ func run() error {
 	}
 	dir := flag.String("data", filepath.Join(home, "ACOGB"), "private state directory")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "acogb [--data DIR] [open | url | serve | stop | status | service install|remove|status | version]")
+		fmt.Fprintln(os.Stderr, "acogb [--data DIR] [init | setup | open | url | serve | stop | status | service install|remove|status | version]\nacogb init --help    CLI 초기 설정 / Set up from a terminal")
 	}
 	flag.Parse()
 	if flag.Arg(0) == "version" {
@@ -194,6 +232,8 @@ func run() error {
 	ctx, end := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer end()
 	switch flag.Arg(0) {
+	case "init", "setup":
+		return runSetup(ctx, root, flag.Args()[1:])
 	case "serve":
 		return serve(ctx, root)
 	case "service":

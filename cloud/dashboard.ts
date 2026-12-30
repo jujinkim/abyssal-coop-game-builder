@@ -1,5 +1,5 @@
 import { account, begin, callback, cookie, equal, member, read } from './auth.ts';
-import { allowedCommand } from './policy.ts';
+import { allowedCommand, allowedSetup } from './policy.ts';
 import type { Access, Bots, Login, Snapshot, State, User } from './policy.ts';
 
 const respond = (data: unknown, status = 200) =>
@@ -97,30 +97,71 @@ async function handle(req: Request, env: Env) {
   const snapshot = JSON.parse(state.snapshot) as Snapshot;
   const bots = JSON.parse(env.BOT_KEYS) as Bots;
   const id = await account(user, env.ACCOUNT_KEY);
+  if (access.setupRoom && !access.admins?.includes(id)) return fail(403, 'denied');
   const visible = [];
   for (const room of access.rooms) {
+    if (access.setupRoom && room.id !== access.setupRoom) continue;
     const info = snapshot.rooms.find((r) => r.id === room.id);
     if (!info || !(await member(user, room, bots))) continue;
     const role = access.admins?.includes(id) ? 3 : room.owners?.includes(id) ? 2 : 0;
+    if (info.waiting && role < 2) {
+      info.waiting = { since: info.waiting.since, count: info.waiting.count };
+    }
     visible.push({ ...info, role });
   }
   if (!visible.length) return fail(403, 'denied');
-  if (req.method === 'GET' && path === '/api/state')
+  if (req.method === 'GET' && path === '/api/state') {
+    const waiting = visible.filter((r) => r.waiting && r.role >= 2);
+    if (waiting.length) {
+      const requests = await env.DB.prepare(
+        "SELECT id FROM commands WHERE id LIKE 'start-%' AND expires>?",
+      )
+        .bind(now)
+        .all<{ id: string }>();
+      const ids = new Set(requests.results.map((row) => row.id));
+      for (const room of waiting) room.waiting!.queued = ids.has('start-' + room.id);
+    }
+    const setup = access.setupRoom
+      ? {
+          platform: user.platform,
+          error: access.setupError,
+          queued: !!(await env.DB.prepare('SELECT 1 FROM commands WHERE id=? AND expires>?')
+            .bind('first-' + access.setupRoom, now)
+            .first()),
+        }
+      : undefined;
     return respond({
       rooms: visible,
       health: snapshot.health,
       seen: state.seen,
       online: now - state.seen < 90,
+      setup,
     });
+  }
   if (req.method === 'POST' && path === '/api/action') {
     if (now - state.seen >= 90) return fail(503, 'offline');
-    const action = await parse<Record<string, unknown>>(req, 20000);
+    const action = await parse<Record<string, unknown>>(req, access.setupRoom ? 40000 : 20000);
     const room = visible.find((r) => r.id === action.room);
     if (!room || room.role < 2) return fail(403, 'denied');
-    if (!allowedCommand(action, room)) return fail(400, 'invalid');
-    const id = crypto.randomUUID();
+    if (
+      access.setupRoom
+        ? room.role !== 3 || !allowedSetup(action, access.setupRoom)
+        : !allowedCommand(action, room)
+    )
+      return fail(400, 'invalid');
+    if (access.setupRoom || action.kind === 'start-game') {
+      const key = (access.setupRoom ? 'first-' : 'start-') + room.id;
+      const value = JSON.stringify({ ...action, actor: access.setupRoom ? id : undefined, id: key });
+      await env.DB.prepare(
+        'INSERT INTO commands(id,value,expires) SELECT ?,?,? FROM current_state WHERE id=1 AND access=? ON CONFLICT(id) DO UPDATE SET value=excluded.value, expires=excluded.expires WHERE commands.expires<=?',
+      )
+        .bind(key, value, now + 300, state.access, now)
+        .run();
+      return respond({ queued: true }, 202);
+    }
+    const commandID = crypto.randomUUID();
     await env.DB.prepare('INSERT INTO commands(id,value,expires) VALUES(?,?,?)')
-      .bind(id, JSON.stringify({ ...action, id }), now + 300)
+      .bind(commandID, JSON.stringify({ ...action, id: commandID }), now + 300)
       .run();
     return respond({ queued: true }, 202);
   }

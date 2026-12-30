@@ -37,6 +37,8 @@ type Config struct {
 	Settings
 	Secrets map[string]string `json:"secrets"`
 	Admins  []string          `json:"admins,omitempty"`
+	Pending *Handoff          `json:"pending,omitempty"`
+	Revoke  string            `json:"revoke,omitempty"`
 }
 type Pair struct {
 	Platform string     `json:"platform"`
@@ -46,6 +48,9 @@ type Pair struct {
 	actor    string
 }
 type App struct {
+	writes                  sync.Mutex
+	handoffError            string
+	startErrors             map[string]string
 	connected               *chat.Hub
 	Store                   *core.Store
 	Root, Scratch, Instance string
@@ -91,6 +96,10 @@ func (a *App) Config() Config {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	c := a.cfg
+	if c.Pending != nil {
+		copy := *c.Pending
+		c.Pending = &copy
+	}
 	c.Admins = slices.Clone(c.Admins)
 	c.Secrets = map[string]string{}
 	for k, v := range a.cfg.Secrets {
@@ -104,7 +113,11 @@ func (a *App) configView() map[string]any {
 	for _, key := range secretKeys {
 		set[key] = c.Secrets[key] != ""
 	}
-	return map[string]any{"settings": c.Settings, "configured": set, "adminCount": len(c.Admins), "instance": a.Instance}
+	var platform string
+	if c.Pending != nil {
+		platform = c.Pending.Link.Platform
+	}
+	return map[string]any{"settings": c.Settings, "configured": set, "adminCount": len(c.Admins), "instance": a.Instance, "handoff": platform}
 }
 func (a *App) persist(c Config) error {
 	if c.Language != "ko" && c.Language != "en" || c.Step < 0 || c.Step > 6 || c.Concurrent < 1 || c.Concurrent > 16 || c.Minutes < 1 || c.Minutes > 180 || !c.Default.Valid() || c.Default.Provider == "" || c.Account != "" && !accountID.MatchString(c.Account) || c.RunnerImage != "" && !localImage.MatchString(c.RunnerImage) {
@@ -129,7 +142,19 @@ func (a *App) persist(c Config) error {
 	if err := a.Store.Put("config", c); err != nil {
 		return err
 	}
-	a.Store.Protect(deny)
+	a.setConfig(c)
+	return nil
+}
+
+// Caller holds mu and has durably saved the same configuration.
+func (a *App) setConfig(c Config) {
+	if c.Pending != nil && a.cfg.Pending == nil || c.Revoke != "" && a.cfg.Revoke == "" {
+		a.lastSync = 0
+		a.handoffError = ""
+		a.pair = Pair{}
+		a.receipts = nil
+	}
+	a.Store.Protect(a.Deny(c))
 	a.cfg = c
 	a.Store.Signal()
 	if c.Enabled {
@@ -142,7 +167,6 @@ func (a *App) persist(c Config) error {
 	case a.signal <- struct{}{}:
 	default:
 	}
-	return nil
 }
 func (a *App) Update(set Settings, secrets map[string]string, clear []string) error {
 	c := a.Config()
@@ -151,6 +175,7 @@ func (a *App) Update(set Settings, secrets map[string]string, clear []string) er
 	set.Enabled = c.Enabled
 	if c.Account != set.Account {
 		set.Dashboard = ""
+		c.Revoke = ""
 	}
 	c.Settings = set
 	for k, v := range secrets {

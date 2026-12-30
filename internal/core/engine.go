@@ -407,6 +407,9 @@ func (e *Engine) Run(ctx context.Context, j Job) error {
 }
 
 func HealthLabel(status, lang string) string {
+	if status == "waiting" {
+		return Local(lang, "게임 시작 대기", "Waiting for first game")
+	}
 	if status == "" {
 		return Local(lang, "확인 전", "Not checked")
 	}

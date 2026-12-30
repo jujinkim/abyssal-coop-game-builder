@@ -46,8 +46,8 @@ func (g *Registry) Execute(ctx context.Context, r core.Room, role core.Role, tex
 }
 func Invitation(lang string) core.Notice {
 	return core.Notice{Join: true, Text: core.Local(lang,
-		"심연빌더 · 이 방에서 참여 후 보내는 잡담과 아이디어를 익명화하여 설정된 AI에 전달하고 공개 웹 게임에 반영합니다. 이미지 해석 시 색상·구도만 사용합니다. 개인 정보·비밀은 보내지 마세요. 철회하면 미처리 자료를 삭제합니다. 이미 공개된 게임 변경은 남습니다. 동의하면 참여를 누르세요.",
-		"ACOGB · Join to send future conversation and ideas here, with identifiers filtered, to the configured AI for a public web game. Optional image analysis uses color and composition only. Never share secrets or personal data. Withdraw to delete pending input. Published changes remain. Select Join to consent.") + "\nhttps://github.com/jujinkim/abyssal-coop-game-builder/blob/main/docs/privacy.md"}
+		"심연빌더 · 참여 후 보내는 대화의 식별정보를 걸러 설정된 AI에 전달하고 공개 웹 게임에 반영합니다. 첫 게임 대기 중에는 텍스트를 암호화해 보관하고 시작할 때 선택한 기간만 사용합니다. 이미지 해석 시 색상·구도만 사용합니다. 개인 정보·비밀은 보내지 마세요. 철회하면 미처리 자료를 삭제합니다. 이미 공개된 변경은 남습니다. 동의하면 참여를 누르세요.",
+		"ACOGB · Join to send future conversation and ideas here, with identifiers filtered, to the configured AI for a public web game. Before the first project, text is stored encrypted until a range is selected. Only that range is used. Optional image analysis uses color and composition only. Never share secrets or personal data. Withdraw to delete pending input. Published changes remain. Select Join to consent.") + "\nhttps://github.com/jujinkim/abyssal-coop-game-builder/blob/main/docs/privacy.md"}
 }
 
 type Handler struct {
@@ -70,6 +70,15 @@ func NewHandler(s *core.Store, h *Hub, admins []string) *Handler {
 			return core.Notice{}, e
 		}
 		lines := []string{r.Name}
+		if len(ps) == 0 {
+			waiting, err := s.Waiting(r.ID, time.Now())
+			if err != nil {
+				return core.Notice{}, err
+			}
+			if waiting != nil {
+				lines = append(lines, fmt.Sprintf(core.Local(r.Language, "첫 게임 대기 · 대화 %d개 · 방장이나 관리자가 대시보드에서 기간을 선택하세요.", "Waiting for first game · %d messages · An owner or administrator can choose a range on the dashboard."), waiting.Count))
+			}
+		}
 		for _, p := range ps {
 			_, u, _ := s.Live(p.ID)
 			mark := ""

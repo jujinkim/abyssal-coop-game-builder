@@ -108,14 +108,17 @@ func (a *App) Health(ctx context.Context) core.Health {
 		}
 		h.Chat = running.Check(ctx, rooms)
 	}
-	if a.Docker(c).Check(ctx) != nil {
+	collectingOnly := c.Enabled && len(rooms) > 0 && !slices.ContainsFunc(rooms, func(r core.Room) bool { return r.Default != "" })
+	if collectingOnly {
+		h.Agent = "waiting"
+	} else if a.Docker(c).Check(ctx) != nil {
 		h.Agent = "sandbox"
 	} else if err = a.agentCheck(ctx, c, c.Default.Provider); err != nil {
 		if c.Default.Fallback == "" || a.agentCheck(ctx, c, c.Default.Fallback) != nil {
 			h.Agent = core.Code(err)
 		}
 	}
-	if _, err = exec.LookPath("git"); err != nil {
+	if _, err = exec.LookPath("git"); err != nil && !collectingOnly {
 		h.Deployment = "source"
 	}
 	workers := false
@@ -160,8 +163,11 @@ func (a *App) updateHealth(ctx context.Context, c Config, h core.Health) {
 	if !changed || ctx.Err() != nil {
 		return
 	}
-	ok := h.Chat == "ok" && h.Agent == "ok" && h.Deployment == "ok"
-	if prev.Agent == "" && ok {
+	healthy := func(check core.Health) bool {
+		return check.Chat == "ok" && (check.Agent == "ok" || check.Agent == "waiting") && check.Deployment == "ok"
+	}
+	ok := healthy(h)
+	if (prev.Agent == "" || healthy(prev)) && ok {
 		return
 	}
 	rooms, _ := a.Store.Rooms()

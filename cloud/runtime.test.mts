@@ -220,6 +220,8 @@ test('D1, authenticated heartbeat, OAuth, room actions and independent monitor',
     );
     tgAllowed = false;
     assert.equal((await request('state', { headers: { cookie: tgCookie } })).status, 403);
+    // Anchor the simulated clock to one heartbeat even when later syncs crossed a second.
+    await db.prepare('UPDATE current_state SET seen=?').bind(visible.seen).run();
     const scheduled = async (offset: number) =>
       watch.scheduled({ scheduledTime: (visible.seen + offset) * 1000, cron: '* * * * *' });
     await scheduled(89);
@@ -237,6 +239,124 @@ test('D1, authenticated heartbeat, OAuth, room actions and independent monitor',
     await scheduled(1320);
     assert.equal(notifications.length, 3);
     assert.match(notifications[2], /recovered/);
+
+    const pending = (ack: string[] = [], setupError = '') =>
+      request('sync', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test-sync', 'content-type': 'application/json' },
+        body: JSON.stringify({
+          snapshot: { rooms: [{ id: 'r', name: 'Discord', projects: [] }], health: {} },
+          access: {
+            setupRoom: 'r',
+            setupError,
+            admins: [owner],
+            rooms: [{ id: 'r', links, language: 'en' }],
+          },
+          ack,
+        }),
+      });
+    assert.equal((await pending()).status, 200);
+    await scheduled(1800);
+    assert.equal(notifications.length, 3, 'no outage alerts before the first game');
+    const view = (cookie: string) => request('state', { headers: { cookie } });
+    tgAllowed = true;
+    assert.equal((await view(tgCookie)).status, 403, 'membership alone cannot finish setup');
+    assert.equal((await view(session)).status, 403, 'paired account still needs access');
+    allow = true;
+    const ready = (await (await view(session)).json()) as { setup: unknown };
+    assert.deepEqual(ready.setup, { platform: 'discord', queued: false, error: '' });
+    for (const hidden of [owner, '456', 'synthetic-credential', 'actor', 'admins']) {
+      assert.equal(
+        JSON.stringify(ready)
+          .replace(/"seen":\d+/g, '')
+          .includes(hidden),
+        false,
+      );
+    }
+    const settings = {
+      schedule: 40,
+      daily: true,
+      images: false,
+      limit: 12,
+      length: 520,
+      rules: '게임'.repeat(2000),
+    };
+    const first = {
+      kind: 'first-game',
+      room: 'r',
+      roomName: 'Ocean',
+      roomRules: '방'.repeat(4000),
+      value: 'Reef',
+      settings,
+    };
+    const send = (body: unknown, cookie = session) =>
+      request('action', {
+        method: 'POST',
+        headers: { cookie, origin, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    assert.equal((await action('r')).status, 400);
+    assert.equal((await send(first, tgCookie)).status, 403);
+    assert.equal((await send({ ...first, actor: owner })).status, 400);
+    assert.equal((await send({ ...first, room: 's' })).status, 403);
+    assert.equal((await send({ ...first, settings: { ...settings, hosting: 'tunnel' } })).status, 400);
+    assert.equal((await send(first)).status, 202);
+    assert.equal((await send({ ...first, value: 'Duplicate' })).status, 202);
+    const queued = (await (await view(session)).json()) as { setup: { queued: boolean } };
+    assert.equal(queued.setup.queued, true);
+    assert.deepEqual(await (await pending()).json(), {
+      actions: [{ ...first, id: 'first-r', actor: owner }],
+    });
+    assert.deepEqual(await (await pending(['first-r'], 'invalid')).json(), { actions: [] });
+    const retry = (await (await view(session)).json()) as { setup: unknown };
+    assert.deepEqual(retry.setup, { platform: 'discord', queued: false, error: 'invalid' });
+    const roomOnly = { kind: 'room-only', room: 'r', roomName: 'Ocean', roomRules: '' };
+    assert.equal((await send({ ...roomOnly, settings })).status, 400);
+    assert.equal((await send(roomOnly, tgCookie)).status, 403);
+    assert.equal((await send(roomOnly)).status, 202);
+    assert.deepEqual(await (await pending()).json(), {
+      actions: [{ ...roomOnly, id: 'first-r', actor: owner }],
+    });
+    await db.prepare('UPDATE current_state SET seen=0').run();
+    assert.equal((await send(first)).status, 503);
+    const savedChat = { since: 1700000000, count: 13, hours: { 1: 4, 5: 2, 99: 7 } };
+    const waiting = (ack: string[] = []) =>
+      request('sync', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test-sync', 'content-type': 'application/json' },
+        body: JSON.stringify({
+          snapshot: { rooms: [{ id: 'r', projects: [], waiting: savedChat }], health: {} },
+          access: {
+            admins: [],
+            rooms: [{ id: 'r', links, owners: [owner], language: 'en', interval: 20 }],
+          },
+          ack,
+        }),
+      });
+    assert.deepEqual(await (await waiting(['first-r'])).json(), { actions: [] });
+    const backlog = async (cookie: string) => {
+      const state = (await (await view(cookie)).json()) as { rooms: Array<{ waiting: unknown }> };
+      return state.rooms[0].waiting;
+    };
+    assert.deepEqual(await backlog(session), { ...savedChat, queued: false });
+    assert.deepEqual(await backlog(tgCookie), { since: 1700000000, count: 13 });
+    const startGame = {
+      room: 'r',
+      kind: 'start-game',
+      value: 'Reef',
+      settings: { rules: '' },
+      window: { unit: 'hours', amount: 3 },
+    };
+    assert.equal((await send(startGame, tgCookie)).status, 403);
+    assert.equal((await send({ kind: 'create', room: 'r', value: 'Skip' })).status, 400);
+    assert.equal((await send(startGame)).status, 202);
+    assert.equal((await send({ ...startGame, window: { unit: 'all' } })).status, 202);
+    assert.deepEqual(await backlog(session), { ...savedChat, queued: true });
+    assert.deepEqual(await (await waiting()).json(), { actions: [{ ...startGame, id: 'start-r' }] });
+    assert.deepEqual(await (await waiting(['start-r'])).json(), { actions: [] });
+    await sync('test-sync');
+    assert.equal((await send(startGame)).status, 400);
+    assert.equal((await send(first)).status, 400, 'completed setups reject first-game');
   } finally {
     await mf.dispose();
   }

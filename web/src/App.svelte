@@ -12,6 +12,7 @@
   } from '@lucide/svelte';
   import { ui, tr, boot, refresh, setLang, inspect, api, perform } from './model.svelte';
   import Setup from './Setup.svelte';
+  import Handoff from './Handoff.svelte';
   import Dashboard from './Dashboard.svelte';
   import Sea from './Sea.svelte';
   onMount(() => {
@@ -19,8 +20,17 @@
     let fetching = false;
     const timer = setInterval(() => {
       ui.now = Date.now();
-      if (ui.booting || ui.locked || ui.setup || document.hidden || fetching) return;
-      if (ui.state && ui.now - last < (ui.local ? 4000 : 30000)) return;
+      if (
+        ui.booting ||
+        ui.locked ||
+        (ui.setup && !ui.config?.handoff) ||
+        document.hidden ||
+        fetching ||
+        ui.busy
+      )
+        return;
+      const starting = ui.state?.setup?.queued || ui.state?.rooms.some((r) => r.waiting?.queued);
+      if (ui.state && ui.now - last < (ui.local || starting ? 4000 : 30000)) return;
       fetching = true;
       last = ui.now;
       refresh()
@@ -70,7 +80,7 @@
         <Languages size={17} />{tr('한국어', 'English')}
       </button>
       {#if !ui.local && !ui.booting && !ui.locked}<button
-          class="bare"
+          class="bare signout"
           aria-label={tr('로그아웃', 'Sign out')}
           onclick={() =>
             perform('', async () => {
@@ -120,6 +130,10 @@
         <button class="bare" onclick={() => boot()}>{tr('다시 시도', 'Retry')}</button>
       </div>
     </section>
+  {:else if ui.config?.handoff || ui.state?.setup}
+    {#key ui.selectedRoom}
+      <Handoff />
+    {/key}
   {:else if ui.setup && ui.config}
     <Setup />
   {:else if ui.state}

@@ -30,6 +30,7 @@ export async function monitor(env: MonitorEnv, now: number) {
   const row = await env.DB.prepare('SELECT seen,access FROM current_state WHERE id=1').first<State>();
   if (!row) return;
   const routes = JSON.parse(row.access) as Access;
+  if (routes.setupRoom) return;
   const alerts = await env.DB.prepare('SELECT target,notified FROM alerts').all<{
     target: string;
     notified: number;

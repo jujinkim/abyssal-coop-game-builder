@@ -24,7 +24,7 @@
       'e.g. Each round must end within three minutes.',
     )}></textarea>
 </label>
-{#if !creating || ui.local}
+{#if !creating || ui.local || ui.state?.setup}
   <div class="grid three">
     <label class="field">
       {tr('수집 주기', 'Interval')}<select bind:value={project.schedule}>

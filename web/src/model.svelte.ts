@@ -17,6 +17,7 @@ export type Settings = {
 };
 export type Config = {
   settings: Settings;
+  handoff?: Platform | '';
   configured: Record<string, boolean>;
   adminCount: number;
   instance: string;
@@ -29,7 +30,14 @@ export type Room = {
   rules: string;
   links?: Link[];
 };
-export type RoomState = Room & { projects: ProjectState[]; role: number };
+export type Waiting = {
+  since: number;
+  count: number;
+  hours?: Record<string, number>;
+  queued?: boolean;
+  error?: string;
+};
+export type RoomState = Room & { projects: ProjectState[]; role: number; waiting?: Waiting };
 export type Project = {
   id: string;
   room: string;
@@ -80,6 +88,7 @@ export type Health = {
   deployment: string;
 };
 export type Status = {
+  setup?: { platform: Platform; error?: string; queued: boolean };
   rooms: RoomState[];
   health: Health;
   seen: number;
@@ -207,6 +216,7 @@ export const tr = (ko: string, en: string) => (ui.lang === 'ko' ? ko : en);
 export function label(code?: string) {
   const words: Record<string, [string, string]> = {
     ok: ['정상', 'Online'],
+    waiting: ['게임 시작 대기', 'Waiting for first game'],
     unconfigured: ['설정 필요', 'Setup required'],
     offline: ['오프라인', 'Offline'],
     unavailable: ['연결을 확인하세요', 'Check connection'],
@@ -218,6 +228,8 @@ export function label(code?: string) {
     deploy: ['배포 실패', 'Deploy failed'],
     rollback: ['이전 배포 복구 실패', 'Rollback failed'],
     invalid: ['입력값과 중복 이름을 확인하세요', 'Check fields and duplicate names'],
+    empty: ['선택한 기간에 대화가 없습니다.', 'No messages in this range.'],
+    changed: ['상태가 바뀌었습니다. 다시 확인하세요.', 'State changed. Refresh and try again.'],
     unknown: ['확인 불가', 'Unknown'],
     denied: ['권한이나 연결을 확인하세요', 'Check permissions and connection'],
     internal: ['처리 중 오류가 발생했습니다', 'Operation failed'],
@@ -281,7 +293,26 @@ export function setLang(l: Language) {
   if (ui.config) ui.config.settings.language = l;
 }
 export async function refresh() {
+  if (ui.local && ui.config?.handoff) {
+    const config = await api<Config>('config');
+    if (!config.handoff) {
+      ui.config = config;
+      ui.setup = !config.settings.enabled;
+      if (ui.setup) await inspect();
+    }
+  }
   const data = await api<Status>('state');
+  if (
+    ui.state?.setup &&
+    !data.setup &&
+    data.rooms.some((r) => r.id === ui.selectedRoom && (r.default || r.waiting))
+  ) {
+    const join = ui.state.setup.platform === 'discord' ? '!join' : '/join';
+    ui.notice = tr(
+      '서버가 시작됐습니다. 채널에서 ' + join + ' 명령으로 참여 안내를 보내세요.',
+      'Server started. Send ' + join + ' in the chat to share opt-in instructions.',
+    );
+  }
   ui.state = data;
   if (!data.rooms.some((r) => r.id === ui.selectedRoom)) ui.selectedRoom = data.rooms[0]?.id ?? '';
   const room = data.rooms.find((r) => r.id === ui.selectedRoom);
@@ -315,7 +346,7 @@ export async function boot() {
       ui.config = await api<Config>('config');
       ui.setup = !ui.config.settings.enabled;
       setLang(ui.config.settings.language);
-      if (ui.setup)
+      if (ui.setup && !ui.config.handoff)
         inspect().catch(() => {
           ui.error = label('unavailable');
         });

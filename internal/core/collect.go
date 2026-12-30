@@ -47,6 +47,9 @@ func (s *Store) forget(tx *sql.Tx, room string, l Link, actor string) error {
 		if _, err := tx.Exec("DELETE FROM messages WHERE scope=?", link); err != nil {
 			return err
 		}
+		if _, err := tx.Exec("DELETE FROM waiting_messages WHERE scope=?", link); err != nil {
+			return err
+		}
 		_, err := tx.Exec("DELETE FROM consent WHERE link=?", link)
 		return err
 	}
@@ -61,7 +64,9 @@ func (s *Store) forget(tx *sql.Tx, room string, l Link, actor string) error {
 	var pid string
 	var cycle int64
 	for {
-		err = tx.QueryRow("SELECT project,cycle FROM messages WHERE scope=? AND (project,cycle)>(?,?) ORDER BY project,cycle LIMIT 1", link, pid, cycle).Scan(&pid, &cycle)
+		err = tx.QueryRow(`SELECT project,cycle FROM messages WHERE scope=?1 AND (project,cycle)>(?2,?3)
+			UNION ALL SELECT project,cycle FROM waiting_messages WHERE scope=?1 AND (project,cycle)>(?2,?3)
+			ORDER BY project,cycle LIMIT 1`, link, pid, cycle).Scan(&pid, &cycle)
 		if errors.Is(err, sql.ErrNoRows) {
 			break
 		}
@@ -73,6 +78,9 @@ func (s *Store) forget(tx *sql.Tx, room string, l Link, actor string) error {
 			return err
 		}
 		if _, err = tx.Exec("DELETE FROM messages WHERE bucket=?", bucket); err != nil {
+			return err
+		}
+		if _, err = tx.Exec("DELETE FROM waiting_messages WHERE bucket=?", bucket); err != nil {
 			return err
 		}
 	}
@@ -186,6 +194,16 @@ func (s *Store) Collect(ctx context.Context, in Incoming, now time.Time) (bool, 
 	if in.At.Unix() < joined || in.At.After(now.Add(5*time.Minute)) {
 		return false, nil
 	}
+	if r.Default == "" && !strings.ContainsAny(text, "[]") {
+		inserted, err := s.collectWaiting(r, l, in, now, seq, actor, seed)
+		if !errors.Is(err, ErrChanged) {
+			return inserted, err
+		}
+		r, err = s.Room(r.ID)
+		if err != nil {
+			return false, err
+		}
+	}
 	p, body, explicit, err := s.Route(r, text)
 	if err != nil {
 		return false, err
@@ -193,12 +211,7 @@ func (s *Store) Collect(ctx context.Context, in Incoming, now time.Time) (bool, 
 	if !explicit && !p.Daily {
 		return false, nil
 	}
-	for _, secret := range s.secrets() {
-		if len(secret) >= 6 {
-			body = strings.ReplaceAll(body, secret, "…")
-		}
-	}
-	idea := Idea{Text: Clean(body, p.Length, append(in.Names, in.Author)...)}
+	idea := Idea{Text: s.cleanText(in, body, p.Length)}
 	if in.Image != nil && p.Images {
 		if data, e := in.Image(ctx); e == nil {
 			idea.Visual, _ = Visual(data)
@@ -253,4 +266,13 @@ func (s *Store) Collect(ctx context.Context, in Incoming, now time.Time) (bool, 
 		return tx.QueryRow("SELECT EXISTS(SELECT 1 FROM messages WHERE seq=?)", seq).Scan(&inserted)
 	})
 	return inserted && err == nil, err
+}
+
+func (s *Store) cleanText(in Incoming, body string, length int) string {
+	for _, secret := range s.secrets() {
+		if len(secret) >= 6 {
+			body = strings.ReplaceAll(body, secret, "…")
+		}
+	}
+	return Clean(body, length, append(in.Names, in.Author)...)
 }

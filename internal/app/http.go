@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/jujinkim/abyssal-coop-game-builder/internal/chat"
@@ -23,7 +22,6 @@ type Local struct {
 	Host     string
 	Token    string
 	Shutdown func()
-	writes   sync.Mutex
 }
 
 func answer(w http.ResponseWriter, status int, v any) {
@@ -102,8 +100,8 @@ func (t *Local) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" {
 		result, err = t.get(r)
 	} else {
-		t.writes.Lock()
-		defer t.writes.Unlock()
+		t.App.writes.Lock()
+		defer t.App.writes.Unlock()
 		result, err = t.post(r)
 	}
 	if err != nil {
@@ -146,7 +144,18 @@ func (t *Local) post(r *http.Request) (any, error) {
 	ctx, end := context.WithTimeout(r.Context(), 12*time.Minute)
 	defer end()
 	c := a.Config()
+	if c.Pending != nil && r.URL.Path != "/api/shutdown" && r.URL.Path != "/api/handoff/cancel" && r.URL.Path != "/api/service" {
+		return nil, core.ErrDenied
+	}
 	switch r.URL.Path {
+	case "/api/handoff":
+		var v SetupRequest
+		if decode(r, &v) != nil {
+			return nil, core.ErrInvalid
+		}
+		return nil, a.beginHandoff(v)
+	case "/api/handoff/cancel":
+		return nil, a.cancelHandoff()
 	case "/api/config":
 		var in struct {
 			Settings Settings          `json:"settings"`
@@ -241,7 +250,8 @@ func (t *Local) post(r *http.Request) (any, error) {
 		return a.Health(ctx), nil
 	case "/api/enable":
 		var in struct {
-			Enabled bool `json:"enabled"`
+			Enabled     bool   `json:"enabled"`
+			WaitingRoom string `json:"waitingRoom"`
 		}
 		if decode(r, &in) != nil {
 			return nil, core.ErrInvalid
@@ -251,12 +261,37 @@ func (t *Local) post(r *http.Request) (any, error) {
 			if err != nil || len(rooms) == 0 {
 				return nil, core.ErrInvalid
 			}
+			var begin bool
 			for _, room := range rooms {
-				if room.Default == "" || len(room.Links) == 0 {
+				if len(room.Links) == 0 {
 					return nil, core.ErrInvalid
+				}
+				if room.Default == "" {
+					waiting, err := a.Store.Waiting(room.ID, time.Now())
+					if err != nil {
+						return nil, err
+					}
+					if waiting == nil {
+						if in.WaitingRoom != room.ID {
+							return nil, core.ErrInvalid
+						}
+						begin = true
+					}
 				}
 			}
 			c.Step = 6
+			c.Revoke = ""
+			if begin {
+				c.Enabled = true
+				a.mu.Lock()
+				defer a.mu.Unlock()
+				if err := a.Store.BeginWaiting(in.WaitingRoom, c, time.Now()); err != nil {
+					return nil, err
+				}
+				a.setConfig(c)
+				a.syncSoon()
+				return nil, nil
+			}
 		}
 		c.Enabled = in.Enabled
 		if err := a.persist(c); err != nil {

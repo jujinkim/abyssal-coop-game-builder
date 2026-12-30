@@ -10,12 +10,13 @@ import (
 // Action is the entire remote management protocol. Only the local host
 // chooses deployment, credentials, agent configuration and linked accounts.
 type Action struct {
-	ID       string   `json:"id,omitempty"`
-	Room     string   `json:"room"`
-	Project  string   `json:"project,omitempty"`
-	Kind     string   `json:"kind"`
-	Value    string   `json:"value,omitempty"`
-	Settings *Project `json:"settings,omitempty"`
+	ID       string       `json:"id,omitempty"`
+	Room     string       `json:"room"`
+	Project  string       `json:"project,omitempty"`
+	Kind     string       `json:"kind"`
+	Value    string       `json:"value,omitempty"`
+	Settings *Project     `json:"settings,omitempty"`
+	Window   *StartWindow `json:"window,omitempty"`
 }
 
 func (s *Store) Apply(role Role, a Action, now time.Time) error {
@@ -40,6 +41,15 @@ func (s *Store) Apply(role Role, a Action, now time.Time) error {
 		return ErrUnknown
 	}
 	switch a.Kind {
+	case "start-game":
+		if a.Window == nil || a.Project != "" {
+			return ErrInvalid
+		}
+		p := NewProject(a.Room, strings.TrimSpace(a.Value))
+		if a.Settings != nil {
+			p.Rules = strings.TrimSpace(a.Settings.Rules)
+		}
+		err = s.startFromChat(p, *a.Window, now)
 	case "room-rules":
 		r.Rules = strings.TrimSpace(a.Value)
 		err = s.SaveRoom(r)

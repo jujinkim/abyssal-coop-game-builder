@@ -13,6 +13,25 @@ A group chat can keep building the same game. Participants talk about lunch, com
 3. Install [Git](https://git-scm.com/downloads), [Docker](https://docs.docker.com/get-started/get-docker/) with Linux containers and [Node.js](https://nodejs.org/en/download). Install the tested Wrangler CLI with `npm install -g wrangler@4.177.0`. Restart ACOGB after changing PATH.
 4. Choose Codex or Claude Code, save a dedicated [OpenAI](https://platform.openai.com/api-keys) or [Anthropic](https://platform.claude.com/settings/keys) API key, then **Prepare runner**. This builds a local image containing both CLIs. Existing personal CLI sessions are detected for information only. The host authenticates model calls. Containers run without network access. Set spending limits at each provider. Model and effort are optional.
 
+## Terminal setup
+
+Use a [source build](#build-from-source) for these commands. The `v0.1.0-alpha.1` archives predate this feature. From the repository, run `./bin/acogb init --lang en`. From an extracted directory, use `./acogb` or `.\acogb.exe` instead. The `setup` alias accepts the same options.
+
+| Command | Result |
+| --- | --- |
+| `acogb init` | Check credentials and link one chat, then finish setup in the Cloudflare dashboard. |
+| `acogb init --start room` | Name the room in the terminal and begin opt-in text collection. Select a range later. |
+| `acogb init --start game` | Name both the room and its first game. Development starts after the first collection with messages. |
+| `acogb init --local` | Verify the AI and bot credentials, then continue at Cloudflare account setup in the local console. |
+| `acogb init --cancel` | Revoke a pending handoff. Saved keys and cloud resources remain. |
+
+1. Install the dependencies above. Select one agent and one chat platform. Enter credentials only at hidden prompts. Press Enter to keep a stored key. Enter `:local` to continue in the local console.
+2. Follow the printed invite link. Discord's application ID is detected from the bot. Grant the bot access to the chosen private channel.
+3. Use an existing Wrangler login, run `wrangler login` in another terminal, or supply a scoped API token. Choose the Cloudflare account if prompted. Enter the OAuth client secret and, for Telegram, the Web Login client ID.
+4. Confirm deployment of the two Workers and D1 database. Charges may apply. Register the exact callback shown, using the settings below. Send the five-minute link command in the target chat yourself and confirm the channel ID.
+5. By default, open the dashboard from any browser and sign in as the account that sent the link command. Only this account with current chat access can finish setup. Choose **Create a game now** or **Set up the room only**. Collection, development and outage notices wait for that choice. Run `init` again to recover a pending link. Keep the daemon running.
+6. Send `!join` on Discord or `/join` on Telegram after setup. Each person must opt in. Credentials and hosting settings are managed on the host. Use `--data DIR` before the command to select an existing data directory.
+
 ## Connect one or both platforms
 
 **Discord.** An existing server with a dedicated private text channel works. Use an account allowed to install server apps. In the [Developer Portal](https://discord.com/developers/applications), choose **New Application**, then **Bot → Privileged Gateway Intents → Message Content Intent** and save. Obtain the bot token under **Bot**, enter it only in the local bot token field and choose **Save and verify → Invite bot**. Resetting a token invalidates the old one. Leave the Interactions Endpoint URL blank.
@@ -26,8 +45,14 @@ If **Default Install Settings** is hidden, open **Installation → Installation 
 1. Register a `workers.dev` subdomain under Cloudflare **Workers & Pages**. In the wizard, use Wrangler login or a scoped API token with account lookup, Workers Scripts and D1 access. Select the intended account.
 2. Enter the Discord application ID and OAuth2 client secret, or Telegram Web Login credentials from BotFather. Select **Provision Cloudflare** to create or update a D1 database, a dashboard Worker and a separate scheduled monitor. Bot credentials are copied to Worker Secrets. Repeat this after rotating credentials.
 3. Register the exact displayed URL ending in `/api/callback/discord` under **OAuth2 → Redirects** or the Telegram origin and `/api/callback/telegram` URL under **Web Login → Allowed URLs**. Members sign in to the dashboard. The games are public by default.
-4. Create a room. Choose **Pair chat** and send the displayed `!link` or `/link` command in the intended chat within five minutes. **Saving grants the sender bot administrator privileges across rooms.** Use your own account and check the channel before saving. Add an optional room owner by platform and user ID. Name the first game and set its rules.
-5. Run **Test connections**, choose whether to start at sign-in and select **Start server**. The dashboard can now send a consent notice. Select **Join** in chat and post an idea. The first game begins after the first non-empty collection. Check the play link, then suggest a change for the next interval.
+4. Create a room. Choose **Pair chat** and send the displayed `!link` or `/link` command in the intended chat within five minutes. **Saving grants the sender bot administrator privileges across rooms.** Use your own account and check the channel before saving. Add an optional room owner by platform and user ID. Create the first game or choose **Set up the room only**.
+5. Run **Test connections**, choose whether to start at sign-in and select **Start server**. The local dashboard can now send an invitation. Select **Join** in chat and post an idea. For a preconfigured project, development begins after the first non-empty collection.
+
+### Start from collected chat
+
+Room-only setup saves opted-in text on the host, encrypted, up to the latest 10 messages per person every 20 minutes and 500 characters each. No images, AI jobs or prior chat history are included. Use untagged chat while waiting. Withdrawal deletes pending messages.
+
+The room owner or administrator can choose **All so far**, **Last N hours**, **Last N days** or **New messages only**. Counts reflect the latest sync. The host checks original message times when it processes the request. A day is 24 hours and the lower boundary is inclusive. **Start from chat** queues the first job immediately and deletes messages outside the selection. An empty range leaves collection intact. **Start fresh** discards the backlog and waits for new messages. The default interval after launch is 20 minutes.
 
 For a self-hosted game select **Private server + Cloudflare Tunnel**, provide a public hostname and a dedicated loopback port, and separately route a named Tunnel to `http://127.0.0.1:PORT`. Keep `cloudflared` running. Verify the public URL yourself. Optional GitHub backups require an existing private repository, `gh auth login` and SSH write access. Enter `owner/repository` in the project settings.
 

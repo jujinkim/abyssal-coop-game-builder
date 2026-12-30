@@ -24,6 +24,7 @@ var (
 	ErrUnknown     = errors.New("unknown-project")
 	ErrPaused      = errors.New("paused")
 	ErrChanged     = errors.New("changed")
+	ErrEmpty       = errors.New("empty")
 	ErrAgent       = errors.New("agent")
 	ErrAuth        = errors.New("auth")
 	ErrSandbox     = errors.New("sandbox")
@@ -37,7 +38,7 @@ var (
 )
 
 func Code(err error) string {
-	for _, e := range []error{ErrInvalid, ErrDenied, ErrUnknown, ErrPaused, ErrChanged, ErrAgent, ErrAuth, ErrSandbox, ErrBuild, ErrRules, ErrDeploy, ErrRollback, ErrSource, ErrExpired, ErrUnavailable} {
+	for _, e := range []error{ErrInvalid, ErrDenied, ErrUnknown, ErrPaused, ErrChanged, ErrEmpty, ErrAgent, ErrAuth, ErrSandbox, ErrBuild, ErrRules, ErrDeploy, ErrRollback, ErrSource, ErrExpired, ErrUnavailable} {
 		if errors.Is(err, e) {
 			return e.Error()
 		}
@@ -107,8 +108,14 @@ type Project struct {
 	Port int    `json:"port,omitempty"`
 }
 
+const (
+	defaultSchedule = 20
+	defaultLimit    = 10
+	defaultLength   = 500
+)
+
 func NewProject(room, name string) Project {
-	return Project{ID: ID(), Room: room, Name: name, Schedule: 20, Limit: 10, Length: 500, Daily: true, Hosting: Workers}
+	return Project{ID: ID(), Room: room, Name: name, Schedule: defaultSchedule, Limit: defaultLimit, Length: defaultLength, Daily: true, Hosting: Workers}
 }
 func (p Project) Public() Project { p.Backup = ""; p.Host = ""; p.Port = 0; return p }
 

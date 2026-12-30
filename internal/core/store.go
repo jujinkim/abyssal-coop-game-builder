@@ -82,7 +82,7 @@ func OpenStore(dir string) (*Store, error) {
 	}
 	s := &Store{db: db, Vault: v, Wake: make(chan struct{}, 1)}
 	var last int64
-	if err = db.QueryRow("SELECT coalesce(max(seq),0) FROM messages").Scan(&last); err != nil {
+	if err = db.QueryRow("SELECT max(coalesce((SELECT max(seq) FROM messages),0),coalesce((SELECT max(seq) FROM waiting_messages),0))").Scan(&last); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -120,10 +120,18 @@ CREATE INDEX IF NOT EXISTS by_author_window ON messages(bucket);
 CREATE INDEX IF NOT EXISTS by_consent_scope ON messages(scope,project,cycle);
 CREATE INDEX IF NOT EXISTS by_window ON messages(project,cycle,bucket);
 CREATE INDEX IF NOT EXISTS by_job ON messages(job,project,sent,seq);
+CREATE TABLE IF NOT EXISTS waiting_rooms(
+ room TEXT PRIMARY KEY REFERENCES rooms, project TEXT NOT NULL UNIQUE, started INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS waiting_messages(
+ seq INTEGER PRIMARY KEY,project TEXT NOT NULL REFERENCES waiting_rooms(project) ON DELETE CASCADE,
+ cycle INTEGER NOT NULL,scope TEXT NOT NULL,bucket TEXT NOT NULL,sent INTEGER NOT NULL,payload BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS waiting_author ON waiting_messages(bucket,sent,seq);
+CREATE INDEX IF NOT EXISTS waiting_scope ON waiting_messages(scope,project,cycle);
+CREATE INDEX IF NOT EXISTS waiting_range ON waiting_messages(project,sent);
 CREATE TABLE IF NOT EXISTS polls(id TEXT PRIMARY KEY,job INTEGER NOT NULL REFERENCES jobs,project TEXT NOT NULL,room TEXT NOT NULL,question TEXT NOT NULL,until_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS votes(poll TEXT NOT NULL REFERENCES polls ON DELETE CASCADE,voter TEXT NOT NULL,choice INTEGER NOT NULL,PRIMARY KEY(poll,voter));
 CREATE TABLE IF NOT EXISTS actions(id TEXT PRIMARY KEY,applied INTEGER NOT NULL);
-PRAGMA user_version=1;
+PRAGMA user_version=2;
 `
 
 func encode(x any) []byte {
@@ -233,44 +241,46 @@ func (s *Store) SaveRoom(r Room) error {
 	lock := s.publication(r.ID)
 	lock.Lock()
 	defer lock.Unlock()
-	return s.tx(func(tx *sql.Tx) error {
-		old, err := s.getRoom(tx, r.ID)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
+	return s.tx(func(tx *sql.Tx) error { return s.saveRoom(tx, r) })
+}
+
+func (s *Store) saveRoom(tx *sql.Tx, r Room) error {
+	old, err := s.getRoom(tx, r.ID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if r.Default != "" {
+		var x int
+		if tx.QueryRow("SELECT 1 FROM projects WHERE id=? AND room=?", r.Default, r.ID).Scan(&x) != nil {
+			return ErrUnknown
 		}
-		if r.Default != "" {
-			var x int
-			if tx.QueryRow("SELECT 1 FROM projects WHERE id=? AND room=?", r.Default, r.ID).Scan(&x) != nil {
-				return ErrUnknown
+	}
+	// Unlinking or withdrawing platform permission forgets unprocessed material.
+	for _, l := range old.Links {
+		kept := false
+		for _, n := range r.Links {
+			if l.Key() == n.Key() && l.Guild == n.Guild && (n.Platform != Telegram || n.TelegramApproved) {
+				kept = true
 			}
 		}
-		// Unlinking or withdrawing platform permission forgets unprocessed material.
-		for _, l := range old.Links {
-			kept := false
-			for _, n := range r.Links {
-				if l.Key() == n.Key() && l.Guild == n.Guild && (n.Platform != Telegram || n.TelegramApproved) {
-					kept = true
-				}
-			}
-			if !kept {
-				if err = s.forget(tx, r.ID, l, ""); err != nil {
-					return err
-				}
+		if !kept {
+			if err = s.forget(tx, r.ID, l, ""); err != nil {
+				return err
 			}
 		}
-		if _, err = tx.Exec("INSERT INTO rooms VALUES(?,?) ON CONFLICT(id) DO UPDATE SET config=excluded.config", r.ID, s.Vault.Seal("room:"+r.ID, encode(r))); err != nil {
-			return err
+	}
+	if _, err = tx.Exec("INSERT INTO rooms VALUES(?,?) ON CONFLICT(id) DO UPDATE SET config=excluded.config", r.ID, s.Vault.Seal("room:"+r.ID, encode(r))); err != nil {
+		return err
+	}
+	if _, err = tx.Exec("DELETE FROM links WHERE room=?", r.ID); err != nil {
+		return err
+	}
+	for _, l := range r.Links {
+		if _, err = tx.Exec("INSERT INTO links VALUES(?,?)", s.Vault.Hash("route", l.Key()), r.ID); err != nil {
+			return ErrInvalid
 		}
-		if _, err = tx.Exec("DELETE FROM links WHERE room=?", r.ID); err != nil {
-			return err
-		}
-		for _, l := range r.Links {
-			if _, err = tx.Exec("INSERT INTO links VALUES(?,?)", s.Vault.Hash("route", l.Key()), r.ID); err != nil {
-				return ErrInvalid
-			}
-		}
-		return nil
-	})
+	}
+	return nil
 }
 func (s *Store) getProject(q queryer, id string) (Project, error) {
 	var p Project
@@ -311,39 +321,80 @@ func (s *Store) SaveProject(p Project, now time.Time) error {
 	lock.Lock()
 	defer lock.Unlock()
 	err := s.tx(func(tx *sql.Tx) error {
-		r, err := s.getRoom(tx, p.Room)
-		if err != nil {
+		// A range selection is required to consume or discard pending chat.
+		var waiting bool
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM waiting_rooms WHERE room=?)", p.Room).Scan(&waiting); err != nil {
 			return err
 		}
-		old, err := s.getProject(tx, p.ID)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
+		if waiting {
+			return ErrChanged
 		}
-		if old.ID != "" && old.Room != p.Room {
-			return ErrDenied
-		}
-		if old.ID != "" && (old.Images && !p.Images || old.Daily && !p.Daily) {
-			if err = s.restrict(tx, p); err != nil {
-				return err
-			}
-		}
-		next := now.Add(time.Duration(p.Schedule) * time.Minute).Unix()
-		// Keep the current collection boundary stable across edits.
-		if _, err = tx.Exec(`INSERT INTO projects(id,room,name,config,next,paused) VALUES(?,?,?,?,?,?)
- ON CONFLICT(id) DO UPDATE SET name=excluded.name,config=excluded.config,paused=excluded.paused`,
-			p.ID, p.Room, strings.ToLower(p.Name), s.Vault.Seal("project:"+p.ID, encode(p)), next, p.Paused); err != nil {
-			return ErrInvalid
-		}
-		if r.Default == "" {
-			r.Default = p.ID
-			_, err = tx.Exec("UPDATE rooms SET config=? WHERE id=?", s.Vault.Seal("room:"+r.ID, encode(r)), r.ID)
-		}
-		return err
+		return s.saveProject(tx, p, now)
 	})
 	if err == nil {
 		s.Signal()
 	}
 	return err
+}
+
+func (s *Store) saveProject(tx *sql.Tx, p Project, now time.Time) error {
+	r, err := s.getRoom(tx, p.Room)
+	if err != nil {
+		return err
+	}
+	old, err := s.getProject(tx, p.ID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if old.ID != "" && old.Room != p.Room {
+		return ErrDenied
+	}
+	if old.ID != "" && (old.Images && !p.Images || old.Daily && !p.Daily) {
+		if err = s.restrict(tx, p); err != nil {
+			return err
+		}
+	}
+	next := now.Add(time.Duration(p.Schedule) * time.Minute).Unix()
+	// Keep the current collection boundary stable across edits.
+	if _, err = tx.Exec(`INSERT INTO projects(id,room,name,config,next,paused) VALUES(?,?,?,?,?,?)
+ ON CONFLICT(id) DO UPDATE SET name=excluded.name,config=excluded.config,paused=excluded.paused`,
+		p.ID, p.Room, strings.ToLower(p.Name), s.Vault.Seal("project:"+p.ID, encode(p)), next, p.Paused); err != nil {
+		return ErrInvalid
+	}
+	if r.Default == "" {
+		r.Default = p.ID
+		_, err = tx.Exec("UPDATE rooms SET config=? WHERE id=?", s.Vault.Seal("room:"+r.ID, encode(r)), r.ID)
+	}
+	return err
+}
+
+// Initialize writes the first linked room, its requested start mode and the
+// encrypted host settings together. A replay cannot replace them.
+func (s *Store) Initialize(r Room, p *Project, config any, now time.Time) error {
+	if !r.Valid() || r.Default != "" || len(r.Links) != 1 || HasSecret(encode(r.Public()), s.secrets()) ||
+		p != nil && (!p.Valid() || p.Room != r.ID || HasSecret(encode(p), s.secrets())) {
+		return ErrInvalid
+	}
+	return s.tx(func(tx *sql.Tx) error {
+		var exists bool
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM rooms)").Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			return ErrChanged
+		}
+		if err := s.saveRoom(tx, r); err != nil {
+			return err
+		}
+		if p == nil {
+			return s.beginWaiting(tx, r.ID, config, now)
+		}
+		if err := s.saveProject(tx, *p, now); err != nil {
+			return err
+		}
+		_, err := tx.Exec("INSERT OR REPLACE INTO private VALUES(?,?)", "config", s.Vault.Seal("config", encode(config)))
+		return err
+	})
 }
 func (s *Store) Live(id string) (commit, url string, err error) {
 	err = s.db.QueryRow("SELECT live,url FROM projects WHERE id=?", id).Scan(&commit, &url)

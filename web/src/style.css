@@ -236,6 +236,9 @@ code {
 .tools {
   gap: 16px;
 }
+.tools .signout {
+  min-width: 40px;
+}
 .bare,
 .button,
 .good,
@@ -1294,7 +1297,7 @@ body:has(dialog[open]) {
   .hero h1 {
     font-size: 19px;
   }
-  .tools .bare svg {
+  .tools .bare:not(.signout) svg {
     display: none;
   }
   .toolIcon {

@@ -322,3 +322,82 @@ func TestTwoPlatformsTwoReleases(t *testing.T) {
 		t.Fatal("scratch leak", entries)
 	}
 }
+
+// Exercise the first build with a real local checkout and a network-isolated
+// runner. Provider input and all outgoing notifications stay in this test.
+func TestFirstGameFromCollectedChat(t *testing.T) {
+	if os.Getenv("ACOGB_CONTAINER_TEST") != "1" {
+		t.Skip("container integration")
+	}
+	ctx := t.Context()
+	dir := t.TempDir()
+	s, err := core.OpenStore(dir)
+	must(t, err)
+	defer s.Close()
+	now := time.Now().Truncate(time.Second)
+	before := now.Add(-3 * time.Hour)
+	r := core.Room{ID: core.ID(), Name: "Night", Rules: "No purchase", Language: "en", Links: []core.Link{
+		{Platform: core.Discord, Channel: "12345", Guild: "99"},
+		{Platform: core.Telegram, Channel: "-97999", TelegramApproved: true},
+	}}
+	must(t, s.SaveRoom(r))
+	must(t, s.BeginWaiting(r.ID, map[string]bool{"enabled": true}, before))
+	for _, link := range r.Links {
+		must(t, s.Consent(r, link, "989867", true, before))
+	}
+	discord, tg := &recorder{broken: true}, &recorder{}
+	hub := &Hub{Providers: map[string]core.ChatProvider{core.Discord: discord, core.Telegram: tg}}
+	h := NewHandler(s, hub, nil)
+	receive := func(link int, at time.Time, text string) {
+		must(t, h.Receive(ctx, core.Incoming{Author: "989867", ID: core.ID(), Link: r.Links[link], At: at, Text: text}))
+	}
+	// localBuilder rejects this marker anywhere in an agent request.
+	receive(0, before.Add(time.Minute), "embedded-test-secret")
+	receive(0, now.Add(-time.Minute), "pears")
+	receive(1, now.Add(-time.Hour), "moon")
+	receive(1, now, "/status")
+	if len(tg.sent) != 1 || !strings.Contains(tg.sent[0], "3 messages") {
+		t.Fatal("missing waiting status")
+	}
+	if j, err := s.Claim(now); err != nil || j.ID != 0 {
+		t.Fatal("development began before selection")
+	}
+	action := core.Action{Room: r.ID, Kind: "start-game", Value: "Farm", Settings: &core.Project{Rules: "One orchard, now at night"}, Window: &core.StartWindow{Unit: "hours", Amount: 1}}
+	must(t, s.Apply(core.Owner, action, now))
+	room, err := s.Room(r.ID)
+	must(t, err)
+	p, err := s.Project(room.Default)
+	must(t, err)
+	// Keep the test publication on a private loopback port.
+	addr, err := net.Listen("tcp", "127.0.0.1:0")
+	must(t, err)
+	p.Hosting, p.Host, p.Port = core.Tunnel, "farm.invalid", addr.Addr().(*net.TCPAddr).Port
+	addr.Close()
+	must(t, s.SaveProject(p, now))
+	sandbox := &agent.Docker{Instance: "test-" + core.ID()}
+	if sandbox.Check(ctx) != nil {
+		must(t, sandbox.Prepare(ctx, dir))
+	}
+	tunnel := &ship.Tunnel{Root: filepath.Join(dir, "live"), Source: ship.Git{Root: filepath.Join(dir, "repos"), Scratch: filepath.Join(dir, "work")}, Instance: sandbox.Instance}
+	defer tunnel.Close()
+	engine := core.Engine{Store: s, Sandbox: sandbox, Agents: map[string]core.AgentProvider{"fixture": &localBuilder{t: t, store: s, project: p}}, Defaults: core.AgentSettings{Provider: "fixture"}, Source: tunnel.Source, Deploy: map[string]core.DeploymentProvider{core.Tunnel: tunnel}, Broadcast: hub.Broadcast}
+	j, err := s.Claim(now)
+	must(t, err)
+	if j.ID == 0 {
+		t.Fatal("no first job")
+	}
+	must(t, engine.Run(ctx, j))
+	live, _, err := s.Live(p.ID)
+	must(t, err)
+	if live == "" {
+		t.Fatal("no local Git revision")
+	}
+	response, err := http.Get("http://127.0.0.1:" + strconv.Itoa(p.Port))
+	must(t, err)
+	defer response.Body.Close()
+	data, err := io.ReadAll(response.Body)
+	must(t, err)
+	if !bytes.Contains(data, []byte("moon pears 1")) {
+		t.Fatal("missing first build")
+	}
+}

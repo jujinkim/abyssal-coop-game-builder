@@ -39,8 +39,9 @@ type Status struct {
 }
 type RoomStatus struct {
 	Room
-	Projects []Status `json:"projects"`
-	Role     Role     `json:"role"`
+	Projects []Status       `json:"projects"`
+	Role     Role           `json:"role"`
+	Waiting  *WaitingStatus `json:"waiting,omitempty"`
 }
 
 func (s *Store) Deadline() time.Time {
@@ -104,10 +105,11 @@ func (s *Store) Advance(now time.Time) ([]Cycle, error) {
 				}
 			}
 		}
+		// A collecting room can stay without a project for days.
+		if _, err = tx.Exec("DELETE FROM seen WHERE expires<=?", now.Unix()); err != nil {
+			return err
+		}
 		if len(due) > 0 {
-			if _, err = tx.Exec("DELETE FROM seen WHERE expires<=?", now.Unix()); err != nil {
-				return err
-			}
 			if _, err = tx.Exec("DELETE FROM actions WHERE applied<?", now.Add(-72*time.Hour).Unix()); err != nil {
 				return err
 			}
@@ -301,6 +303,12 @@ func (s *Store) Snapshot(public bool) ([]RoomStatus, error) {
 		projects, err := s.Projects(r.ID)
 		if err != nil {
 			return nil, err
+		}
+		if len(projects) == 0 {
+			rs.Waiting, err = s.Waiting(r.ID, time.Now())
+			if err != nil {
+				return nil, err
+			}
 		}
 		for _, p := range projects {
 			st := Status{Project: p}

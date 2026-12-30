@@ -25,6 +25,8 @@
 
 ### 저장 위치와 삭제
 
+**방만 초기화**한 경우 참여 후 수신한 텍스트를 첫 게임을 시작하거나 참여를 철회할 때까지 서버에 암호화해 보관합니다. 20분마다 1인 최근 10개, 메시지당 500자까지 남기고 이미지는 제외합니다. 방장이나 관리자가 시작 범위를 선택하면 해당 대화만 개발 대기열로 옮기고 나머지는 삭제합니다. 원격 설정 시 Cloudflare D1에 수집 시작 시각과 시간별 개수를 동기화합니다. 멤버 화면에는 총개수만, 방장과 관리자 화면에는 범위별 개수도 표시합니다.
+
 | 위치 | 보관 범위 |
 | --- | --- |
 | 운영자의 PC | 설정, 연결 정보와 미처리 소재는 로컬 키로 암호화합니다. 동의·권한에는 키가 있는 해시, 개인별 제한에는 게임·수집 주기별 값을 씁니다. 동의와 역할은 철회·해제 시까지 유지합니다. |
@@ -44,6 +46,8 @@
 ACOGB is self-hosted. The operator of your installation decides which chats, AI providers and hosts it uses. Check the room notice for those details and a contact for privacy requests. Operators should publish their specific providers, locations, retention terms and contact details alongside this notice. Leave participation off if anything is unclear.
 
 **Join** authorizes use of future messages, including casual conversation, as input for a public web game. Linked Discord channels in the same logical room share consent. Telegram requires separate consent in each group, plus operator confirmation that this use is permitted. Linked chats share votes, change summaries and reasons for discarded ideas. Playing a public game, voting and signing in do not opt you into conversation collection.
+
+**Room-only setup** saves encrypted text on the operator's host until the first game starts or you withdraw. Up to 10 recent messages per person per 20 minutes are kept, 500 characters each, without images. The owner or administrator selects a time range for the first game. Selected messages move to the development queue and the rest are deleted. A configured dashboard syncs the collection start time and hourly counts to Cloudflare D1. Members see the total. Owners and administrators can preview counts by range.
 
 - The bot receives platform events and checks routing, membership, roles, consent, duplicate events and per-person limits. It excludes bot messages, commands, votes and ordinary messages from people who have not opted in from the creative queue.
 - It filters known names, mentions, links, contact details and common credential patterns. Free text can still identify people. Keep sensitive information out of chat, room names and rules. Optional image input extracts aspect, colors and brightness locally. Original pixels, metadata and file names stay out of the model prompt and game.
