@@ -229,9 +229,38 @@ func (s *Store) Seal(j Job, r Room, p Project) (bool, error) {
 	})
 	return sealed && err == nil, err
 }
+
+// Active reports whether the job may continue: its material and permission
+// still hold and the game is not paused.
 func (s *Store) Active(id int64) bool {
-	var ok bool
-	return s.db.QueryRow("SELECT state='running' AND invalid=0 FROM jobs WHERE id=?", id).Scan(&ok) == nil && ok
+	ok, err := s.active(id)
+	return ok && err == nil
+}
+func (s *Store) active(id int64) (ok bool, err error) {
+	err = s.db.QueryRow("SELECT state='running' AND invalid=0 AND paused=0 FROM jobs JOIN projects ON jobs.project=projects.id WHERE jobs.id=?", id).Scan(&ok)
+	return ok, err
+}
+
+// Watch cancels the returned context with ErrChanged as soon as the job stops
+// being active. A model call or vote that can no longer count ends at once
+// instead of running up costs until its next check.
+func (s *Store) Watch(ctx context.Context, id int64) (context.Context, context.CancelFunc) {
+	watched, cancel := context.WithCancelCause(ctx)
+	go func() {
+		for {
+			changed := s.nextCommit()
+			if ok, err := s.active(id); err == nil && !ok {
+				cancel(ErrChanged)
+				return
+			}
+			select {
+			case <-changed:
+			case <-watched.Done():
+				return
+			}
+		}
+	}()
+	return watched, func() { cancel(context.Canceled) }
 }
 
 // Read bounded pages and release the database connection before calling the

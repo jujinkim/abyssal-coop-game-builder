@@ -26,6 +26,9 @@ type Store struct {
 	protected  atomic.Pointer[[]string]
 	receiveSeq atomic.Int64
 	Wake       chan struct{}
+
+	commitMu sync.Mutex
+	commit   chan struct{} // closed by the next commit, nil while nobody waits
 }
 
 // Channel credentials are invalidated between requests, one room at a time.
@@ -181,7 +184,24 @@ func (s *Store) tx(f func(*sql.Tx) error) error {
 	if err = f(tx); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
+	if s.commit != nil {
+		close(s.commit)
+		s.commit = nil
+	}
+	return nil
+}
+func (s *Store) nextCommit() <-chan struct{} {
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
+	if s.commit == nil {
+		s.commit = make(chan struct{})
+	}
+	return s.commit
 }
 func (s *Store) linkID(room string, l Link) string {
 	// Discord participants join the logical room. Telegram consent is never

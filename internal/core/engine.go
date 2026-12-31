@@ -33,6 +33,8 @@ type run struct {
 	// settled means Finish stored or requeued the job. Another worker may own
 	// it from then on, so this run must not touch its state again.
 	settled bool
+	// sealed means the release is decided. Later changes apply to the next one.
+	sealed bool
 }
 
 func (e *Engine) agentSettings(p Project) AgentSettings {
@@ -186,7 +188,7 @@ func (x *run) load() error {
 	if err != nil {
 		return err
 	}
-	if p.Paused || !s.Active(x.j.ID) {
+	if !s.Active(x.j.ID) {
 		return ErrChanged
 	}
 	r, err := s.Room(p.Room)
@@ -197,7 +199,10 @@ func (x *run) load() error {
 	x.p = p
 	return nil
 }
-func (x *run) work(ctx context.Context) (Result, error) {
+
+// work prepares a release under ctx, which ends when the job loses its material.
+// The release itself runs under deploy and always completes or rolls back.
+func (x *run) work(ctx, deploy context.Context) (Result, error) {
 	if err := x.load(); err != nil {
 		return Result{}, err
 	}
@@ -306,7 +311,8 @@ func (x *run) work(ctx context.Context) (Result, error) {
 			if !sealed {
 				continue
 			}
-			return done, x.promote(ctx, d, release, done)
+			x.sealed = true
+			return done, x.promote(deploy, d, release, done)
 		}
 	}
 	if err == nil {
@@ -368,7 +374,12 @@ func (e *Engine) Run(ctx context.Context, j Job) error {
 	job, end := context.WithTimeout(ctx, timeout)
 	defer end()
 	x := run{Engine: e, j: j}
-	res, err := x.work(job)
+	active, stop := e.Store.Watch(job, j.ID)
+	res, err := x.work(active, job)
+	stop()
+	if err != nil && !x.sealed && context.Cause(active) == ErrChanged {
+		err = ErrChanged
+	}
 	if err != nil && !x.settled {
 		if ctx.Err() != nil {
 			err = ctx.Err()

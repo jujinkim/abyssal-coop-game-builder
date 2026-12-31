@@ -47,7 +47,10 @@ func (s *memorySource) Save(context.Context, string, string, string, string) (st
 }
 func (*memorySource) SetLive(context.Context, string, string) error { return nil }
 
-type scriptedHost struct{ check, deploy func() }
+type scriptedHost struct {
+	check  func()
+	deploy func(context.Context)
+}
 
 func (h scriptedHost) Check(context.Context, Release) error {
 	if h.check != nil {
@@ -55,9 +58,9 @@ func (h scriptedHost) Check(context.Context, Release) error {
 	}
 	return nil
 }
-func (h scriptedHost) Deploy(context.Context, Release) (string, error) {
+func (h scriptedHost) Deploy(ctx context.Context, _ Release) (string, error) {
 	if h.deploy != nil {
-		h.deploy()
+		h.deploy(ctx)
 	}
 	return "https://game.invalid", nil
 }
@@ -163,7 +166,7 @@ func TestSlowDeploymentNeverBlocksChat(t *testing.T) {
 	f.add(0, "moon")
 	f.advance()
 	j := f.claim()
-	s := newStudio(f, scriptedHost{deploy: func() {
+	s := newStudio(f, scriptedHost{deploy: func(ctx context.Context) {
 		done := make(chan error, 1)
 		unlinked := f.room
 		unlinked.Links = f.room.Links[:1]
@@ -181,6 +184,11 @@ func TestSlowDeploymentNeverBlocksChat(t *testing.T) {
 			check(t, err)
 		case <-time.After(5 * time.Second):
 			t.Error("chat waits for the deployment")
+		}
+		select {
+		case <-ctx.Done():
+			t.Error("a later change interrupted a decided release")
+		case <-time.After(50 * time.Millisecond):
 		}
 	}})
 	check(t, s.Run(t.Context(), j))
@@ -235,6 +243,120 @@ func TestChangesBeforeReleaseStopIt(t *testing.T) {
 				t.Fatal("stopped candidate was released", err, s.source.saved, s.notices)
 			}
 		})
+	}
+}
+
+// waitingAgent runs a callback inside a model call, then waits for its end.
+type waitingAgent struct {
+	AgentProvider
+	run func(context.Context, Request) (Result, error)
+}
+
+func (a waitingAgent) Run(ctx context.Context, r Request, _ AgentHook) (Result, error) {
+	return a.run(ctx, r)
+}
+
+func TestInvalidWorkStopsDuringTheModelCall(t *testing.T) {
+	apply := func(kind string, set func(*Project)) func(*fixture) error {
+		return func(f *fixture) error {
+			p := f.project
+			if set != nil {
+				set(&p)
+			}
+			return f.Apply(Owner, Action{Room: f.room.ID, Project: p.ID, Kind: kind, Value: "one hand", Settings: &p}, f.now)
+		}
+	}
+	changes := map[string]func(*fixture) error{
+		"withdrawal": func(f *fixture) error { return f.Consent(f.room, f.room.Links[0], "4251122", false, f.now) },
+		"unlink": func(f *fixture) error {
+			r := f.room
+			r.Links = r.Links[1:]
+			return f.SaveRoom(r)
+		},
+		"daily chat off": apply("settings", func(p *Project) { p.Daily = false }),
+		"pause":          apply("pause", nil),
+		"rules":          apply("rules", nil),
+	}
+	for name, change := range changes {
+		for _, phase := range []string{"plan", "develop", "review"} {
+			t.Run(name+" during "+phase, func(t *testing.T) {
+				t.Parallel()
+				f := setup(t)
+				f.add(0, "moon")
+				f.add(1, "zombie karaoke")
+				f.advance()
+				j := f.claim()
+				s := newStudio(f, scriptedHost{})
+				normal := s.Agents["fixture"]
+				changed, stopped, extra := false, false, 0
+				s.Defaults.Fallback = "spare"
+				s.Agents["fixture"] = waitingAgent{run: func(ctx context.Context, r Request) (Result, error) {
+					if stopped {
+						extra++
+					}
+					if r.Phase == phase && !changed {
+						changed = true
+						check(t, change(f))
+						wait := 5 * time.Second
+						if name == "rules" {
+							wait = 50 * time.Millisecond
+						}
+						select {
+						case <-ctx.Done():
+							stopped = true
+							return Result{}, ErrAgent
+						case <-time.After(wait):
+						}
+					}
+					return normal.Run(ctx, r, nil)
+				}}
+				s.Agents["spare"] = waitingAgent{run: func(context.Context, Request) (Result, error) {
+					extra++
+					return Result{}, ErrAgent
+				}}
+				err := s.Run(t.Context(), j)
+				if name == "rules" {
+					check(t, err)
+					if stopped || s.source.saved != 1 {
+						t.Fatal("a rule edit threw away valid work")
+					}
+					return
+				}
+				if !stopped || extra != 0 || !errors.Is(err, ErrChanged) || s.source.saved != 0 || len(s.notices) != 0 {
+					t.Fatal("invalid work kept running", stopped, extra, err, s.source.saved, s.notices)
+				}
+				jobs, err := f.History(f.project.ID, 0, 10)
+				check(t, err)
+				if len(jobs) != 1 || jobs[0].State != "queued" || jobs[0].Code != "" {
+					t.Fatal("remaining material was not queued again", jobs)
+				}
+			})
+		}
+	}
+}
+
+func TestInvalidWorkEndsItsVote(t *testing.T) {
+	f := setup(t)
+	f.add(0, "moon")
+	f.advance()
+	j := f.claim()
+	s := newStudio(f, scriptedHost{})
+	s.answer(func(Request) (Result, error) {
+		return Result{Question: &Question{Prompt: "Weather?", Options: []string{"Fog", "Rain"}}}, nil
+	})
+	s.Broadcast = func(_ context.Context, _ Room, n Notice) error {
+		if n.Poll == nil {
+			t.Error("unexpected notice", n.Text)
+			return nil
+		}
+		return f.Consent(f.room, f.room.Links[0], "4251122", false, f.now)
+	}
+	start := time.Now()
+	if err := s.Run(t.Context(), j); !errors.Is(err, ErrChanged) || time.Since(start) > 10*time.Second {
+		t.Fatal("vote outlived its job", err, time.Since(start))
+	}
+	if p, err := f.Poll(f.project.ID); err != nil || p != nil || len(s.phases) != 1 {
+		t.Fatal("open vote or extra model call left behind", p, err, s.phases)
 	}
 }
 
