@@ -89,7 +89,7 @@ func (s session) request(ctx context.Context, path string, input, output any) er
 	if resp.StatusCode != http.StatusOK {
 		var e struct{ Error string }
 		_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&e)
-		for _, kind := range []error{core.ErrAuth, core.ErrInvalid, core.ErrExpired, core.ErrChanged, core.ErrSource, core.ErrSandbox, core.ErrUnavailable, core.ErrDeploy} {
+		for _, kind := range []error{core.ErrAuth, core.ErrInvalid, core.ErrExpired, core.ErrChanged, core.ErrSource, core.ErrSandbox, core.ErrUnavailable, core.ErrDeploy, core.ErrWrangler} {
 			if e.Error == core.Code(kind) {
 				return kind
 			}

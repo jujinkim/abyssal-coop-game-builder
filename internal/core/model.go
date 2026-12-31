@@ -39,12 +39,13 @@ var (
 	ErrExpired           = errors.New("expired")
 	ErrUnavailable       = errors.New("unavailable")
 	ErrNewer             = errors.New("newer-data")
+	ErrWrangler          = errors.New("wrangler-missing")
 	// ErrPartial is an ErrUnavailable where at least one chat got the message.
 	ErrPartial = fmt.Errorf("some chats: %w", ErrUnavailable)
 )
 
 func Code(err error) string {
-	for _, e := range []error{ErrInvalid, ErrDenied, ErrUnknown, ErrPaused, ErrChanged, ErrEmpty, ErrAgent, ErrAuth, ErrSandbox, ErrRunnerUnavailable, ErrBuild, ErrRules, ErrDeploy, ErrRollback, ErrSource, ErrExpired, ErrUnavailable, ErrNewer} {
+	for _, e := range []error{ErrInvalid, ErrDenied, ErrUnknown, ErrPaused, ErrChanged, ErrEmpty, ErrAgent, ErrAuth, ErrSandbox, ErrRunnerUnavailable, ErrBuild, ErrRules, ErrDeploy, ErrRollback, ErrSource, ErrExpired, ErrUnavailable, ErrNewer, ErrWrangler} {
 		if errors.Is(err, e) {
 			return e.Error()
 		}

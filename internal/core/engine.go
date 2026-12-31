@@ -433,7 +433,7 @@ func HealthLabel(status, lang string) string {
 	if lang != "ko" {
 		return status
 	}
-	labels := map[string]string{"ok": "정상", "unconfigured": "설정 필요", "sandbox": "격리 환경 오류", "auth": "인증 실패", "heartbeat": "상태 전송 실패", "source": "Git 오류", "unavailable": "연결 실패", "discord": "Discord 연결 실패", "telegram": "Telegram 연결 실패"}
+	labels := map[string]string{"ok": "정상", "unconfigured": "설정 필요", "sandbox": "격리 환경 오류", "auth": "인증 실패", "heartbeat": "상태 전송 실패", "source": "Git 오류", "unavailable": "연결 실패", "wrangler-missing": "Wrangler 설치 필요", "discord": "Discord 연결 실패", "telegram": "Telegram 연결 실패"}
 	if text := labels[status]; text != "" {
 		return text
 	}

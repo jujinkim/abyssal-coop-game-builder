@@ -245,6 +245,7 @@ export function label(code?: string) {
     ok: ['정상', 'Online'],
     waiting: ['게임 시작 대기', 'Waiting for first game'],
     unconfigured: ['설정 필요', 'Setup required'],
+    'wrangler-missing': ['Wrangler를 설치하세요', 'Install Wrangler'],
     offline: ['오프라인', 'Offline'],
     unavailable: ['연결을 확인하세요', 'Check connection'],
     bridge: ['외부 봇 연결 대기', 'Waiting for external bot'],

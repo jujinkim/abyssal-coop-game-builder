@@ -51,18 +51,21 @@ func (a *App) agentCheck(ctx context.Context, c Config, name string) error {
 
 // Wrangler starts a whole Node process. Reuse a successful check for a while,
 // but repeat a failed one every time so a recovery shows up at once.
-func (a *App) accountCheck(ctx context.Context, c Config) bool {
+func (a *App) accountCheck(ctx context.Context, c Config) error {
 	key := a.Store.Vault.Hash("account", c.Account, c.Secrets["cloudflare"])
 	if a.accountKey == key && time.Since(a.accountAt) < 10*time.Minute {
-		return true
+		return nil
 	}
 	a.accountKey = ""
 	accounts, err := a.Wrangler(c).Accounts(ctx)
-	if err != nil || !slices.ContainsFunc(accounts, func(v ship.Account) bool { return v.ID == c.Account }) {
-		return false
+	if err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(accounts, func(v ship.Account) bool { return v.ID == c.Account }) {
+		return core.ErrAuth
 	}
 	a.accountKey, a.accountAt = key, time.Now()
-	return true
+	return nil
 }
 
 // Health runs under checkMu.
@@ -130,8 +133,8 @@ func (a *App) Health(ctx context.Context) core.Health {
 	if workers {
 		if c.Account == "" {
 			h.Deployment = "unconfigured"
-		} else if !a.accountCheck(ctx, c) {
-			h.Deployment = "auth"
+		} else if err = a.accountCheck(ctx, c); err != nil {
+			h.Deployment = core.Code(err)
 		}
 	}
 	if c.Dashboard != "" {

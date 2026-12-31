@@ -413,7 +413,19 @@ func (w *setupWizard) verifyLink(link core.Link) (botInfo, error) {
 func (w *setupWizard) hosting(platform string) error {
 	var accounts []ship.Account
 	w.say("Cloudflare 계정 확인 중…", "Checking Cloudflare accounts…")
-	if err := w.post("accounts", nil, &accounts); err != nil || len(accounts) == 0 {
+	// A new token does not help if the login was never judged.
+	list := func() error {
+		err := w.post("accounts", nil, &accounts)
+		if errors.Is(err, core.ErrUnavailable) {
+			w.say("Cloudflare에 연결하지 못했습니다. 인터넷 연결을 확인하고 다시 실행하세요.", "Could not reach Cloudflare. Check the internet connection and run this again.")
+		}
+		return err
+	}
+	err := list()
+	if errors.Is(err, core.ErrUnavailable) || errors.Is(err, core.ErrWrangler) {
+		return err
+	}
+	if err != nil || len(accounts) == 0 {
 		w.say("Wrangler 인증이 필요합니다. 다른 터미널에서 wrangler login 후 Enter를 누르거나 API 토큰을 입력하세요.", "Sign in with wrangler login in another terminal and press Enter, or enter a Cloudflare API token.")
 		token, err := w.ask("Cloudflare API token", true)
 		if err != nil {
@@ -426,7 +438,10 @@ func (w *setupWizard) hosting(platform string) error {
 		} else if w.cfg.Configured["cloudflare"] {
 			w.say("저장된 토큰을 유지합니다. 삭제는 로컬 관리 화면에서 가능합니다.", "Keeping the stored token. Remove it in the local console to use Wrangler login.")
 		}
-		if err = w.post("accounts", nil, &accounts); err != nil || len(accounts) == 0 {
+		if err = list(); errors.Is(err, core.ErrUnavailable) {
+			return err
+		}
+		if err != nil || len(accounts) == 0 {
 			return core.ErrAuth
 		}
 	}

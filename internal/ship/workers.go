@@ -69,14 +69,50 @@ func (w Wrangler) Accounts(ctx context.Context) ([]Account, error) {
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
-	out, err := w.Run(ctx, dir, "whoami", "--json")
+	cmd := w.Command(ctx, dir, "whoami", "--json")
+	if errors.Is(cmd.Err, exec.ErrNotFound) {
+		return nil, core.ErrWrangler
+	}
+	out, err := cmd.Output()
 	var result struct {
 		Accounts []Account `json:"accounts"`
 	}
-	if err != nil || json.Unmarshal(out, &result) != nil || len(result.Accounts) == 0 {
+	if err != nil || json.Unmarshal(out, &result) != nil {
+		return nil, w.accountFailure(ctx)
+	}
+	if len(result.Accounts) == 0 {
 		return nil, core.ErrAuth
 	}
 	return result.Accounts, nil
+}
+
+// Wrangler fails alike for a rejected login, a lost connection and a Cloudflare
+// outage. It even reports a login it could not renew offline as logged out.
+// Ask Cloudflare itself, and blame the login only if Cloudflare does.
+func (w Wrangler) accountFailure(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, "GET", "https://api.cloudflare.com/client/v4/accounts", nil)
+	if err != nil {
+		return core.ErrUnavailable
+	}
+	if w.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+w.Token)
+	}
+	client := http.Client{Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return core.ErrUnavailable
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case 400, 401, 403:
+		return core.ErrAuth
+	case 200:
+		var list struct{ Result []Account }
+		if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&list) == nil && len(list.Result) == 0 {
+			return core.ErrAuth
+		}
+	}
+	return core.ErrUnavailable
 }
 func (w Wrangler) Login(ctx context.Context) error {
 	dir, err := os.MkdirTemp(w.Scratch, "login-")

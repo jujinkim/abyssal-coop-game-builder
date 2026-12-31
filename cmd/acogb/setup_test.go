@@ -29,7 +29,7 @@ type wizardTest struct {
 	pair                            app.Pair
 	multiple, missingLogin, expired bool
 	docker                          core.DockerStatus
-	prepareErr                      error
+	prepareErr, accountErr          error
 }
 
 func newWizard(t *testing.T, answers ...string) *wizardTest {
@@ -93,6 +93,9 @@ func (m *wizardTest) request(_ context.Context, path string, input, output any) 
 			reply = botInfo{ID: "sample_bot", Invite: "https://t.me/sample_bot?startgroup=true"}
 		}
 	case "accounts":
+		if m.accountErr != nil {
+			return m.accountErr
+		}
 		if m.missingLogin && !m.cfg.Configured["cloudflare"] {
 			return core.ErrAuth
 		}
@@ -226,6 +229,18 @@ func TestSetupTelegramAndCloudflareToken(t *testing.T) {
 	}
 	if !slices.Equal(m.hidden, []string{"sample-ai", "sample-bot", "sample-cloud", "sample-signin"}) || strings.Contains(m.output.String(), "sample-") {
 		t.Fatal("credential handling")
+	}
+}
+
+// Running out of answers fails the test, so a prompt for a token would too.
+func TestSetupBlamesTheConnectionNotTheLogin(t *testing.T) {
+	m := newWizard(t, "", "sample-ai", "", "sample-bot")
+	m.accountErr = core.ErrUnavailable
+	if err := m.w.run(false, false); !errors.Is(err, core.ErrUnavailable) || !strings.Contains(m.output.String(), "Could not reach Cloudflare") {
+		t.Fatal("offline setup gave the wrong advice", err)
+	}
+	if !m.cfg.Configured["discord"] || m.cfg.Configured["cloudflare"] {
+		t.Fatal("setup did not keep its progress")
 	}
 }
 

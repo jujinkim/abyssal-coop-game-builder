@@ -77,40 +77,118 @@ func TestGamesAreCheckedTogether(t *testing.T) {
 	}
 }
 
-func TestCloudAccountCheckIsReused(t *testing.T) {
+func TestCloudAccountCheck(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX CLI fixture")
 	}
 	bin := t.TempDir()
 	calls := filepath.Join(bin, "calls")
 	account := strings.Repeat("0a", 16)
-	script := "#!/bin/sh\necho x >> '" + calls + "'\n[ -f '" + bin + "/down' ] && exit 1\necho '{\"accounts\":[{\"id\":\"" + account + "\",\"name\":\"Fixture\"}]}'\n"
-	must(t, os.WriteFile(filepath.Join(bin, "wrangler"), []byte(script), 0700))
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	good := `echo '{"accounts":[{"id":"` + account + `","name":"Fixture"}]}'`
+	wrangler := func(answer string) {
+		t.Helper()
+		must(t, os.WriteFile(filepath.Join(bin, "wrangler"), []byte("#!/bin/sh\necho x >> '"+calls+"'\n"+answer+"\n"), 0700))
+	}
+	path := os.Getenv("PATH")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+path)
 	a := setup(t)
 	c := a.Config()
 	c.Account = account
-	expect := func(ok bool, total int) {
+	c.Secrets["cloudflare"] = "synthetic-token"
+	must(t, a.persist(c))
+	asked, status, answer := 0, 0, ""
+	old := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = old })
+	http.DefaultTransport = fakeCloud(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "api.cloudflare.com" {
+			return nil, io.EOF
+		}
+		asked++
+		want := ""
+		if token := c.Secrets["cloudflare"]; token != "" {
+			want = "Bearer " + token
+		}
+		if r.URL.String() != "https://api.cloudflare.com/client/v4/accounts" || r.Header.Get("Authorization") != want {
+			t.Error("unexpected request to Cloudflare")
+		}
+		if status == 0 {
+			return nil, io.EOF
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(answer)), Header: http.Header{}}, nil
+	})
+	expect := func(want error, total int) {
 		t.Helper()
 		got := a.accountCheck(t.Context(), c)
 		data, err := os.ReadFile(calls)
 		must(t, err)
-		if n := strings.Count(string(data), "x"); got != ok || n != total {
-			t.Fatalf("result %v after %d calls, expected %v after %d", got, n, ok, total)
+		if n := strings.Count(string(data), "x"); got != want || n != total {
+			t.Fatalf("result %v after %d calls, expected %v after %d", got, n, want, total)
 		}
 	}
-	expect(true, 1)
-	expect(true, 1)
-	c.Secrets["cloudflare"] = "synthetic-token"
-	expect(true, 2)
+
+	wrangler(good)
+	expect(nil, 1)
+	expect(nil, 1)
+	c.Secrets["cloudflare"] = "another-token"
+	expect(nil, 2)
 	a.accountAt = time.Now().Add(-11 * time.Minute)
-	must(t, os.WriteFile(filepath.Join(bin, "down"), nil, 0600))
-	expect(false, 3)
-	expect(false, 4)
-	must(t, os.Remove(filepath.Join(bin, "down")))
-	expect(true, 5)
+	if asked != 0 {
+		t.Fatal("asked Cloudflare about a working login")
+	}
+	wrangler("exit 1")
+	expect(core.ErrUnavailable, 3)
+	expect(core.ErrUnavailable, 4)
+	wrangler(good)
+	expect(nil, 5)
+	c.Secrets["cloudflare"] = "synthetic-token"
 	a.checkHealth(t.Context(), true)
-	expect(true, 6)
+	expect(nil, 6)
+
+	list := `{"result":[{"id":"` + account + `"}]}`
+	for _, v := range []struct {
+		name, wrangler, token string
+		status                int
+		answer                string
+		want                  error
+	}{
+		{"offline", "exit 1", "token", 0, "", core.ErrUnavailable},
+		{"expired login while offline", `echo '{"loggedIn":false}'; exit 1`, "", 0, "", core.ErrUnavailable},
+		{"no login", `echo '{"loggedIn":false}'; exit 1`, "", 403, "{}", core.ErrAuth},
+		{"rejected token", "exit 1", "token", 401, "{}", core.ErrAuth},
+		{"malformed token", "exit 1", "token", 400, "{}", core.ErrAuth},
+		{"token without accounts", "exit 1", "token", 200, `{"result":[]}`, core.ErrAuth},
+		{"working token", "exit 1", "token", 200, list, core.ErrUnavailable},
+		{"rate limit", "exit 1", "token", 429, "{}", core.ErrUnavailable},
+		{"outage", "exit 1", "token", 503, "<html>", core.ErrUnavailable},
+		{"other account", `echo '{"accounts":[{"id":"other"}]}'`, "token", 0, "", core.ErrAuth},
+		{"no account", `echo '{"accounts":[]}'`, "token", 0, "", core.ErrAuth},
+	} {
+		wrangler(v.wrangler)
+		a.accountKey, c.Secrets["cloudflare"], status, answer = "", v.token, v.status, v.answer
+		if got := a.accountCheck(t.Context(), c); got != v.want {
+			t.Errorf("%s: got %v, want %v", v.name, got, v.want)
+		}
+	}
+
+	r, _ := discordRoom(t, a)
+	must(t, a.Store.SaveProject(core.NewProject(r.ID, "Reef"), time.Now()))
+	c = a.Config()
+	wrangler("exit 1")
+	status = 0
+	if h := a.Health(t.Context()); h.Deployment != "unavailable" {
+		t.Error("lost connection shown as", h.Deployment)
+	}
+	status = 403
+	if h := a.Health(t.Context()); h.Deployment != "auth" {
+		t.Error("rejected login shown as", h.Deployment)
+	}
+	if _, err := a.Provision(t.Context()); err != core.ErrAuth {
+		t.Error("setup hid a rejected login", err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	if h := a.Health(t.Context()); h.Deployment != "wrangler-missing" {
+		t.Error("missing Wrangler shown as", h.Deployment)
+	}
 }
 
 func TestSlowSetupBlocksNeitherSettingsNorHeartbeat(t *testing.T) {

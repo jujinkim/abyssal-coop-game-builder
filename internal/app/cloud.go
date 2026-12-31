@@ -328,7 +328,10 @@ func (a *App) Provision(ctx context.Context) (string, error) {
 		return "", core.ErrAuth
 	}
 	accounts, err := w.Accounts(ctx)
-	if err != nil || !slices.ContainsFunc(accounts, func(acc ship.Account) bool { return acc.ID == c.Account }) {
+	if err != nil {
+		return "", err
+	}
+	if !slices.ContainsFunc(accounts, func(acc ship.Account) bool { return acc.ID == c.Account }) {
 		return "", core.ErrAuth
 	}
 	dir, err := os.MkdirTemp(a.Scratch, "cloud-")
