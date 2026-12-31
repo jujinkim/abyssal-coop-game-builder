@@ -43,7 +43,8 @@ func TestEarlierDataMatchesANewInstall(t *testing.T) {
 	}
 	fresh := setup(t)
 	want := layout(t, fresh.Store)
-	for name, old := range map[string]string{"alpha.1": alpha1, "before versions": baseline + "PRAGMA user_version=3;"} {
+	// Git on Windows can check the file out with other line endings.
+	for name, old := range map[string]string{"alpha.1": strings.ReplaceAll(alpha1, "\r\n", "\n"), "before versions": baseline + "PRAGMA user_version=3;"} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			_, err := OpenVault(dir)
