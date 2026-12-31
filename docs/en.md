@@ -90,6 +90,12 @@ Run `acogb status` on the host to see the current diagnosis. The local dashboard
 
 `init` attempts to build a missing default image when Docker is available. ACOGB never installs Docker or changes OS permissions. Collection continues under the usual opt-in rules. New jobs wait, interrupted jobs restart from retained input after recovery, and withdrawal removes pending material. Repeated model calls may incur charges.
 
+## Updating
+
+Run `acogb stop`, replace the executable and start it again. The host adapts stored data at startup and undoes everything if a step fails. Do not open data that a newer version has used with an older one. Later versions refuse with `newer-data`, in which case install the latest version. `v0.1.0-alpha.1` cannot detect this. If startup fails with `unavailable`, check the code after `start failed` in `daemon.log` in the data directory.
+
+To be able to go back, stop the host and copy the whole data directory before updating. ACOGB makes no copy itself, since that would keep chat after a withdrawal. Delete your copy when you no longer need it.
+
 ## Build from source
 
 Use Go 1.26.12 and Node.js 22.20 with npm. Run `npm ci`, `npm run build:go`, `npm run check` and `go test ./...`. See [verification](verification.md) for opt-in container, browser and Worker tests. [GitHub Actions](../.github/workflows/ci.yml) runs them on every push and pull request, plus the default Go tests on macOS and Windows, without real accounts or secrets. The [MIT license](../LICENSE) covers ACOGB. Game licenses and repository visibility are separate decisions.

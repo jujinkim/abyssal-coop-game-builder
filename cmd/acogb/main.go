@@ -30,6 +30,9 @@ import (
 
 var version = "dev"
 
+// exitNewer tells the command that started a daemon why it refused to run.
+const exitNewer = 3
+
 type session struct{ Host, Token string }
 
 func (s session) URL() string { return "http://" + s.Host + "/#key=" + s.Token }
@@ -130,6 +133,7 @@ func serve(ctx context.Context, root string) error {
 	log.SetOutput(logs)
 	a, err := app.Open(root)
 	if err != nil {
+		log.Printf("start failed: %s", core.Code(err))
 		return err
 	}
 	defer a.Store.Close()
@@ -179,7 +183,8 @@ func ensureDaemon(ctx context.Context, root string) (session, error) {
 		if err = cmd.Start(); err != nil {
 			return session{}, err
 		}
-		_ = cmd.Process.Release()
+		stopped := make(chan error, 1)
+		go func() { stopped <- cmd.Wait() }()
 		deadline := time.Now().Add(25 * time.Second)
 		for {
 			s, err = load(root)
@@ -192,6 +197,15 @@ func ensureDaemon(ctx context.Context, root string) (session, error) {
 			select {
 			case <-ctx.Done():
 				return session{}, ctx.Err()
+			case err := <-stopped:
+				// Without an error, another daemon holds the lock and is starting.
+				var exit *exec.ExitError
+				if errors.As(err, &exit) && exit.ExitCode() == exitNewer {
+					return session{}, core.ErrNewer
+				}
+				if err != nil {
+					return session{}, core.ErrUnavailable
+				}
 			case <-time.After(160 * time.Millisecond):
 			}
 		}
@@ -297,6 +311,10 @@ func run() error {
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "ACOGB:", core.Code(err))
+		if errors.Is(err, core.ErrNewer) {
+			fmt.Fprintln(os.Stderr, "더 새로운 버전에서 사용한 데이터입니다. 최신 버전을 설치하세요. / A newer version has used this data. Install the latest version.")
+			os.Exit(exitNewer)
+		}
 		os.Exit(1)
 	}
 }
