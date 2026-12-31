@@ -118,7 +118,7 @@ func TestSlowSetupBlocksNeitherSettingsNorHeartbeat(t *testing.T) {
 		t.Skip("POSIX CLI fixture")
 	}
 	bin := t.TempDir()
-	script := "#!/bin/sh\ncase \"$1\" in\n build) : > '" + bin + "/building'; while [ ! -f '" + bin + "/finish' ]; do sleep 0.02; done ;;\n image) echo linux ;;\nesac\n"
+	script := "#!/bin/sh\ncase \"$1\" in\n build) : > '" + bin + "/building'; while [ -f '" + bin + "/building' ] && [ ! -f '" + bin + "/finish' ]; do sleep 0.02; done ;;\n image) echo linux ;;\nesac\n"
 	must(t, os.WriteFile(filepath.Join(bin, "docker"), []byte(script), 0700))
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	a := setup(t)
