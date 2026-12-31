@@ -173,7 +173,7 @@ sequenceDiagram
 
 | 번호 | 지켜야 할 동작 | 코드 | 테스트 |
 | --- | --- | --- | --- |
-| C1 | 참여한 뒤에 쓴 메시지만 모읍니다. Discord와 Telegram은 초 단위로 비교합니다. 봇, 명령, 버튼 응답은 제외합니다. | `Store.Collect` | `TestWaitingRoomConsentPrivacyAndRestart`, `TestBridgeConsentDeliveryAndWithdrawal`, `TestBridgeKeyPersistenceRotationAndUnlink` |
+| C1 | 참여한 뒤에 쓴 메시지만 모읍니다. Discord와 Telegram은 초 단위로 비교합니다. 봇, 명령, 버튼 응답은 제외합니다. | `Store.Collect`, `fromDiscord`, `Telegram.decode` | `TestWaitingRoomConsentPrivacyAndRestart`, `TestBridgeConsentDeliveryAndWithdrawal`, `TestBridgeKeyPersistenceRotationAndUnlink`, `TestBotMessagesAreNotCollected` |
 | C2 | Discord 동의는 같은 방의 채널이 공유합니다. Telegram과 외부 봇은 채팅마다 따로 받습니다. | `Store.linkID` | `TestLinksShareDiscordLimitsButIsolateTelegramConsent`, `TestBridgeConsentDeliveryAndWithdrawal` |
 | C3 | 운영자가 허용을 확인하지 않은 Telegram 그룹에서는 모으지 않습니다. | `Store.Collect` | `TestOptInTagAndWithdrawal` |
 | C4 | 다시 전달된 메시지는 48시간 동안 한 번만 받습니다. | `Store.Collect` | `TestCrossPlatformCollectionAndPrivacy` |
@@ -182,6 +182,7 @@ sequenceDiagram
 | C7 | 중지된 게임은 태그를 붙인 메시지에만 답합니다. | `Handler.Receive` | `TestPausedGameRepliesOnlyToItsTag` |
 | C8 | 일상 대화를 끄면 태그가 붙은 메시지만 받습니다. 이미지를 끄면 내려받지 않습니다. | `Store.Collect` | `TestOptInTagAndWithdrawal` |
 | C9 | 철회하거나 채팅방 연결을 끊으면 처리하지 않은 입력을 바로 지웁니다. | `Store.forget` | `TestOptInTagAndWithdrawal`, `TestWaitingRoomUnlink` |
+| C10 | 일상 대화를 끄면 이미 모은 태그 없는 대화를, 이미지를 끄면 이미 모은 이미지 정보를 지웁니다. | `Store.restrict` | `TestDisabledCollectionForgetsGatheredMaterial` |
 
 ### 첫 방과 첫 게임
 
@@ -204,13 +205,17 @@ sequenceDiagram
 | J6 | Docker 장애는 실패가 아닙니다. 입력을 유지하고 복구되면 다시 시작합니다. | `Engine.Run`, `Store.ResumeRunner` | `TestRunnerOutageKeepsQueueAndWithdrawal`, `TestAutomaticRunnerRecovery` |
 | J7 | 성공이든 실패든 끝난 작업의 입력은 지웁니다. 실패해도 공개된 버전은 그대로입니다. | `Store.Finish` | `TestCrossPlatformCollectionAndPrivacy`, `TestQueueCoalescesAfterRestart` |
 | J8 | AI 제공자의 요청 한도는 정해진 만큼 기다립니다. 끊긴 응답을 완성된 응답으로 넘기지 않습니다. | `Docker.forward` | `TestTemporaryProviderFailures`, `TestBrokenStreamIsNotPresentedAsComplete` |
+| J9 | 제한 시간이 지나면 AI 요청을 끊고 `timeout`으로 실패합니다. 기본은 30분입니다. | `Engine.Run` | `TestJobTimeLimitEndsTheModelCall`, `TestHostRunsNoMoreJobsThanAllowed` |
+| J10 | 서버 전체에서 설정한 수만큼만 동시에 작업합니다. | `App.work` | `TestHostRunsNoMoreJobsThanAllowed` |
+| J11 | 에이전트 오류나 인증 실패에만 대체 에이전트로 바꿉니다. 모델과 추론 강도 설정은 넘기지 않습니다. | `run.ask` | `TestFallbackAgentTakesOver` |
+| J12 | 입력이 많으면 순서대로 나누어 요약하고 빠뜨리지 않습니다. | `run.plan` | `TestLargeInputIsSummarizedInOrder` |
 
 ### 투표
 
 | 번호 | 지켜야 할 동작 | 코드 | 테스트 |
 | --- | --- | --- | --- |
 | V1 | 질문이 몇 개든 한 작업의 투표 대기는 합쳐서 180초입니다. | `Store.StartPoll` | `TestVoteBudgetAndTies` |
-| V2 | 플랫폼 계정마다, 외부 봇은 채팅의 작성자마다 마지막 표 하나만 셉니다. | `Store.Vote` | `TestBridgeGameAndVote` |
+| V2 | 플랫폼 계정마다, 외부 봇은 채팅의 작성자마다 마지막 표 하나만 셉니다. | `Store.Vote` | `TestLastVotePerAccountCounts`, `TestBridgeGameAndVote` |
 | V3 | 표가 없거나 추천안이 동률이면 추천안, 다른 보기끼리 동률이면 앞의 보기를 고릅니다. | `Winner` | `TestVoteBudgetAndTies` |
 | V4 | 한 채팅에라도 전달되면 투표를 계속하고, 모두 실패하면 추천안으로 바로 진행합니다. | `Store.Ask` | `TestVoteContinuesWhenOneChatIsDown` |
 
@@ -219,8 +224,8 @@ sequenceDiagram
 | 번호 | 지켜야 할 동작 | 코드 | 테스트 |
 | --- | --- | --- | --- |
 | D1 | Seal 이후의 변경은 배포를 멈추지 않으며 배포가 끝나기를 기다리지도 않습니다. | `Store.Seal`, `run.promote` | `TestSlowDeploymentNeverBlocksChat` |
-| D2 | 상태 검사를 통과한 버전만 공개 버전으로 기록합니다. 실패하면 이전 버전으로 되돌립니다. | `run.promote` | `TestTwoPlatformsTwoReleases`† |
-| D3 | 이전 버전 복원도 현재 규칙의 검토와 테스트를 거쳐 새로 배포합니다. | `run.work` | `TestTwoPlatformsTwoReleases`† |
+| D2 | 상태 검사를 통과한 버전만 공개 버전으로 기록합니다. 실패하면 이전 버전으로 되돌리고, 되돌리기도 실패하면 `rollback` 오류로 알립니다. | `run.promote` | `TestFailedReleaseRestoresThePreviousVersion`, `TestTwoPlatformsTwoReleases`† |
+| D3 | 배포에 성공했던 버전만 복원합니다. 복원도 현재 규칙의 검토와 테스트를 거쳐 새로 배포합니다. | `restore`, `run.work` | `TestRestoreAcceptsOnlyReleasedVersions`, `TestRestoredVersionMeetsCurrentRules`, `TestTwoPlatformsTwoReleases`† |
 | D4 | 게임이 배포 설정, 심볼릭 링크, 비밀값을 넣을 수 없습니다. | `Inspect`, `Workers.stage` | `TestIsolatedGitAndExport`, `TestWorkerPackage` |
 
 ### 권한
@@ -252,21 +257,6 @@ sequenceDiagram
 | O4 | 데이터 구조는 시작할 때 모두 바꾸거나 전혀 바꾸지 않습니다. 더 새로운 데이터는 열지 않습니다. | `Store.upgrade` | `TestEarlierDataMatchesANewInstall`, `TestUpgradesApplyOnceAndTogether`, `TestNewerDataIsLeftAlone` |
 | O5 | Cloudflare 연결 장애를 로그인 실패로 알리지 않습니다. | `Wrangler.Accounts` | `TestCloudAccountCheck`, `TestSetupBlamesTheConnectionNotTheLogin` |
 
-## 자동 테스트가 없는 동작
-
-아래 동작은 구현되어 있지만, 일부러 망가뜨려도 현재 테스트가 통과합니다. 이 부분을 고칠 때는 테스트를 먼저 추가하세요.
-
-- 수집 설정을 끌 때 이미 모은 일상 대화와 이미지 정보 삭제 (`Store.restrict`)
-- 작업 제한 시간 (`Engine.Run`)
-- 서버 전체 동시 작업 수 (`App.work`)
-- 에이전트 오류나 인증 실패 때 대체 에이전트로 전환 (`run.ask`)
-- 큰 입력을 순서대로 나누어 요약 (`run.plan`)
-- 되돌리기까지 실패했을 때의 `rollback` 오류 (`run.promote`)
-- 성공 이력에 없는 버전의 복원 거부 (`restore`)
-- 복원할 버전을 현재 규칙으로 다시 검토 (`run.work`)
-- Discord와 Telegram 봇이 쓴 메시지 제외 (`Handler.Receive`, `Store.Collect`)
-- 사용자 번호가 같은 Discord 계정과 Telegram 계정의 표 구분 (`Store.Vote`)
-
 ## 알려진 한계
 
 - Workers에 처음 배포한 버전이 상태 검사에 실패하면 되돌릴 버전이 없습니다. 게임은 실패로 기록하지만 해당 Worker는 남습니다.
@@ -281,13 +271,11 @@ This page lists the behavior that code changes must preserve, with the code and 
 - **Roles.** The host administrator installs Git, Docker and, for Cloudflare, Wrangler on the server computer. ACOGB runs those tools itself. Room owners, participants and dashboard members install nothing.
 - **Structure.** `internal/core` imports no other internal package. Integrations implement its interfaces and `internal/app` connects them. The arrows in the first diagram show code dependencies.
 - **Input.** Only messages written after opting in are collected. They are filtered and encrypted before storage. Withdrawal and unlinking delete unprocessed input at once. A finished job deletes its input whether it succeeded or failed.
-- **Jobs.** Each game runs one job at a time. Collection windows that pass meanwhile become one follow-up job. A withdrawal, unlinked chat, disabled collection setting or paused game stops the model call and the vote, discards the result and queues the remaining input. Docker faults and shutdowns also queue the job again. A rule edit lets the job continue but requires a new review.
+- **Jobs.** Each game runs one job at a time. Collection windows that pass meanwhile become one follow-up job. A withdrawal, unlinked chat, disabled collection setting or paused game stops the model call and the vote, discards the result and queues the remaining input. Docker faults and shutdowns also queue the job again. A rule edit lets the job continue but requires a new review. The time limit ends the model call and fails the job.
 - **Votes.** All questions in a job share 180 seconds. The last vote per account counts. The recommendation wins ties it is part of, silence and failed delivery to every chat.
-- **Releases.** `Store.Seal` is the point of no return. Changes before it stop the job or force another review. Changes after it are stored immediately and apply to the next version. A version is recorded as live only after its health check. Otherwise the previous version is restored.
+- **Releases.** `Store.Seal` is the point of no return. Changes before it stop the job or force another review. Changes after it are stored immediately and apply to the next version. A version is recorded as live only after its health check. Otherwise the previous version is restored. Restoring an earlier version by hand accepts only released versions and repeats the tests and review with current rules.
 - **Access.** Remote requests cannot change models, hosting or credentials. Redelivered requests apply once.
 
 Tests marked † need `ACOGB_CONTAINER_TEST=1`.
-
-**No automated test covers** deleting collected chat and image details when a setting is turned off, the job time limit, the host-wide job limit, switching to the fallback agent, summarizing large input in parts, the `rollback` error, refusing to restore an unknown version, reviewing a restored version against current rules, ignoring messages from Discord and Telegram bots, or keeping votes apart when a Discord and a Telegram account have the same number. Add a test before changing any of these.
 
 **Known limits.** If the first version of a game on Workers fails its health check, there is nothing to restore and that Worker stays online. If the host is killed during a Workers deployment, the new version can stay public while the previous one is on record, until the repeated job deploys successfully. A private server starts the recorded version again.

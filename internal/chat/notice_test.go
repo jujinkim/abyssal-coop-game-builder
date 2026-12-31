@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	d "github.com/bwmarrin/discordgo"
 	"github.com/jujinkim/abyssal-coop-game-builder/internal/core"
 )
 
@@ -96,5 +97,31 @@ func TestVoteContinuesWhenOneChatIsDown(t *testing.T) {
 				<-done
 			}
 		})
+	}
+}
+
+func TestBotMessagesAreNotCollected(t *testing.T) {
+	h, r, p, _, _ := chatRoom(t)
+	now := time.Now()
+	// Consent makes the sender the only difference between the messages.
+	must(t, h.Receive(t.Context(), core.Incoming{Link: r.Links[1], Author: "42", Action: "join"}))
+	discord := func(id string, author d.User, webhook string) core.Incoming {
+		author.ID = "42"
+		return fromDiscord(&d.Message{ID: id, GuildID: "99", ChannelID: "12345", Timestamp: now.Add(time.Second), Author: &author, WebhookID: webhook, Content: "pears"})
+	}
+	telegram := func(id int64, bot bool) core.Incoming {
+		m := &tgMessage{ID: id, Date: now.Unix() + 1, From: tgUser{ID: 42, Bot: bot}, Text: "moon"}
+		m.Chat.ID, m.Chat.Type = -97999, "group"
+		in, _ := NewTelegram("").decode(tgUpdate{Message: m})
+		return in
+	}
+	for _, in := range []core.Incoming{discord("1", d.User{Bot: true}, ""), discord("2", d.User{}, "77"), telegram(1, true), discord("3", d.User{}, ""), telegram(2, false)} {
+		must(t, h.Receive(t.Context(), in))
+	}
+	later := now.Add(21 * time.Minute)
+	cycles, err := h.Store.Advance(later)
+	must(t, err)
+	if len(cycles) != 1 || cycles[0].Project.ID != p.ID || cycles[0].Count != 2 {
+		t.Fatal("expected only the two messages from people", cycles)
 	}
 }

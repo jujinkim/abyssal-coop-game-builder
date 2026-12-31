@@ -281,3 +281,70 @@ func TestSlowSetupBlocksNeitherSettingsNorHeartbeat(t *testing.T) {
 		t.Fatal("repeated command not accepted")
 	}
 }
+
+func TestHostRunsNoMoreJobsThanAllowed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX CLI fixture")
+	}
+	bin := t.TempDir()
+	data := []byte(`{"version":1,"type":"result","result":{"summary":"Later","decisions":[{"kind":"deferred","change":"fixture","reason":"test"}]}}`)
+	script := `#!/bin/sh
+case "$1" in
+  image) echo linux ;;
+  run)
+    IFS= read -r ignored || exit 1
+    while [ -d '` + bin + `' ] && [ ! -f '` + bin + `/finish' ]; do sleep 0.02; done
+    printf '%s\n' '` + stringJSON(map[string]any{"kind": "stdout", "data": data}) + `' '{"kind":"exit","code":0}' ;;
+esac
+`
+	must(t, os.WriteFile(filepath.Join(bin, "docker"), []byte(script), 0700))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	a := setup(t)
+	c := a.Config()
+	c.Enabled, c.Concurrent, c.Minutes = true, 2, 7
+	c.Default.Provider, c.RunnerImage = "fixture", "acogb-fixture:local"
+	must(t, a.persist(c))
+	r, link := discordRoom(t, a)
+	past := time.Now().Add(-21 * time.Minute)
+	must(t, a.Store.Consent(r, link, "53212", true, past))
+	var games []core.Project
+	for i := range 3 {
+		p := core.NewProject(r.ID, fmt.Sprintf("Reef%d", i))
+		must(t, a.Store.SaveProject(p, past))
+		_, err := a.Store.Collect(t.Context(), core.Incoming{Link: link, ID: core.ID(), Author: "53212", At: past, Text: "[" + p.Name + "] Blue reef"}, past)
+		must(t, err)
+		games = append(games, p)
+	}
+	if limit := a.engine(c, nil, games[0]).Timeout; limit != 7*time.Minute {
+		t.Fatal("time limit setting ignored", limit)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx) }()
+	defer func() { stop(); must(t, <-done) }()
+	count := func(state string) (n int) {
+		for _, p := range games {
+			jobs, err := a.Store.History(p.ID, 0, 1)
+			must(t, err)
+			if len(jobs) == 1 && jobs[0].State == state {
+				n++
+			}
+		}
+		return n
+	}
+	wait := func(state string, n int) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); count(state) != n; time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%d jobs are %s, want %d", count(state), state, n)
+			}
+		}
+	}
+	wait("running", 2)
+	time.Sleep(200 * time.Millisecond)
+	if count("running") != 2 || count("queued") != 1 {
+		t.Fatal("job limit ignored", count("running"), count("queued"))
+	}
+	must(t, os.WriteFile(filepath.Join(bin, "finish"), nil, 0600))
+	wait("success", 3)
+}

@@ -10,6 +10,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -196,6 +197,73 @@ func TestOptInTagAndWithdrawal(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+func TestDisabledCollectionForgetsGatheredMaterial(t *testing.T) {
+	picture := func(context.Context) ([]byte, error) {
+		var buf bytes.Buffer
+		err := png.Encode(&buf, image.NewGray(image.Rect(0, 0, 3, 2)))
+		return buf.Bytes(), err
+	}
+	const pictures = 70 // more than one page of the cleanup
+	for _, running := range []bool{false, true} {
+		for name, disable := range map[string]func(*Project){
+			"daily chat": func(p *Project) { p.Daily = false },
+			"images":     func(p *Project) { p.Images = false },
+		} {
+			t.Run(fmt.Sprintf("%s, job running %v", name, running), func(t *testing.T) {
+				f := setup(t)
+				p := f.project
+				p.Images, p.Limit = true, 200
+				check(t, f.SaveProject(p, f.now))
+				f.add(0, "lunch")
+				f.add(0, "[좀비식당] boss")
+				want := []string{"boss"}
+				if name == "images" {
+					want = []string{"lunch", "boss"}
+					for i := range pictures {
+						in := f.in(0, "")
+						if i%2 == 1 {
+							in.Text = fmt.Sprintf("sketch %d", i)
+							want = append(want, in.Text)
+						}
+						in.Image = picture
+						ok, err := f.Collect(t.Context(), in, f.now)
+						check(t, err)
+						if !ok {
+							t.Fatal("picture dropped")
+						}
+					}
+					if c := f.advance(); c.Images != pictures {
+						t.Fatal("missing pictures", c)
+					}
+				} else {
+					f.advance()
+				}
+				var j Job
+				if running {
+					j = f.claim()
+				}
+				disable(&p)
+				check(t, f.Apply(Owner, Action{Room: f.room.ID, Project: p.ID, Kind: "settings", Settings: &p}, f.now))
+				if running {
+					if f.Active(j.ID) {
+						t.Fatal("job continues with material that is no longer allowed")
+					}
+					check(t, f.Finish(j, Result{}, "", "", ErrChanged, f.now))
+				}
+				var got []string
+				for _, idea := range f.ideas(f.claim()) {
+					if idea.Visual != "" {
+						t.Fatal("picture details kept")
+					}
+					got = append(got, idea.Text)
+				}
+				if !slices.Equal(got, want) {
+					t.Fatalf("got %q, want %q", got, want)
+				}
+			})
+		}
+	}
+}
 func TestQueueCoalescesAfterRestart(t *testing.T) {
 	f := setup(t)
 	f.add(1, "one")
@@ -274,6 +342,26 @@ func TestVoteBudgetAndTies(t *testing.T) {
 	}
 	if Winner([]int{2, 2, 1}, 2) != 0 {
 		t.Fatal("option order")
+	}
+}
+
+func TestLastVotePerAccountCounts(t *testing.T) {
+	f := setup(t)
+	f.add(0, "poll")
+	f.advance()
+	p, err := f.StartPoll(f.claim(), f.room.ID, Question{Prompt: "Boss?", Options: []string{"A", "B", "C"}}, f.now)
+	check(t, err)
+	// The same number belongs to different people on the two platforms.
+	for _, v := range []struct {
+		platform string
+		choice   int
+	}{{Discord, 2}, {Discord, 0}, {Telegram, 1}} {
+		check(t, f.Vote(f.room.ID, p.ID, v.platform, "4251122", v.choice, f.now))
+	}
+	open, err := f.Poll(f.project.ID)
+	check(t, err)
+	if !slices.Equal(open.Counts, []int{1, 1, 0}) {
+		t.Fatal("wrong count", open.Counts)
 	}
 }
 

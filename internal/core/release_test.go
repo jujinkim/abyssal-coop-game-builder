@@ -7,7 +7,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -48,8 +50,10 @@ func (s *memorySource) Save(context.Context, string, string, string, string) (st
 func (*memorySource) SetLive(context.Context, string, string) error { return nil }
 
 type scriptedHost struct {
-	check  func()
-	deploy func(context.Context)
+	check    func()
+	deploy   func(context.Context)
+	healthy  error
+	rollback func(Release) error
 }
 
 func (h scriptedHost) Check(context.Context, Release) error {
@@ -64,8 +68,13 @@ func (h scriptedHost) Deploy(ctx context.Context, _ Release) (string, error) {
 	}
 	return "https://game.invalid", nil
 }
-func (scriptedHost) Healthy(context.Context, Release) error  { return nil }
-func (scriptedHost) Rollback(context.Context, Release) error { return nil }
+func (h scriptedHost) Healthy(context.Context, Release) error { return h.healthy }
+func (h scriptedHost) Rollback(_ context.Context, r Release) error {
+	if h.rollback != nil {
+		return h.rollback(r)
+	}
+	return nil
+}
 
 // studio builds a valid game in memory and records every notice and phase.
 type studio struct {
@@ -411,4 +420,239 @@ func TestSettingsFormKeepsLaterPause(t *testing.T) {
 		t.Fatal("saving an older form resumed the game", p.Paused, p.Limit)
 	}
 	check(t, f.Configure(NewProject(f.room.ID, "Sky"), f.now))
+}
+
+func TestFailedReleaseRestoresThePreviousVersion(t *testing.T) {
+	for name, tc := range map[string]struct{ rollback, want error }{
+		"restored":       {nil, ErrDeploy},
+		"restore failed": {ErrUnavailable, ErrRollback},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t)
+			f.add(0, "moon")
+			f.advance()
+			check(t, f.Finish(f.claim(), Result{}, "earlier", "https://game.invalid", nil, f.now))
+			f.add(0, "sun")
+			f.advance()
+			var restored []string
+			s := newStudio(f, scriptedHost{healthy: ErrDeploy, rollback: func(r Release) error {
+				restored = append(restored, r.Previous)
+				return tc.rollback
+			}})
+			err := s.Run(t.Context(), f.claim())
+			if err != tc.want || !slices.Equal(restored, []string{"earlier"}) {
+				t.Fatal("wrong recovery", err, restored)
+			}
+			jobs, err := f.History(f.project.ID, 0, 1)
+			check(t, err)
+			live, _, err := f.Live(f.project.ID)
+			check(t, err)
+			if live != "earlier" || jobs[0].State != "failed" || jobs[0].Code != tc.want.Error() || len(s.notices) != 1 || !strings.Contains(s.notices[0], tc.want.Error()) {
+				t.Fatal("wrong outcome", live, jobs[0], s.notices)
+			}
+		})
+	}
+}
+
+func TestJobTimeLimitEndsTheModelCall(t *testing.T) {
+	for name, tc := range map[string]struct{ set, want time.Duration }{
+		"default": {0, 30 * time.Minute},
+		"chosen":  {5 * time.Minute, 5 * time.Minute},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := setup(t)
+				f.add(0, "moon")
+				f.advance()
+				s := newStudio(f, scriptedHost{})
+				s.Timeout = tc.set
+				s.Defaults.Fallback = "spare"
+				s.Agents["fixture"] = waitingAgent{run: func(ctx context.Context, _ Request) (Result, error) {
+					select {
+					case <-ctx.Done():
+					case <-time.After(24 * time.Hour):
+					}
+					return Result{}, ErrAgent
+				}}
+				s.Agents["spare"] = scriptedAgent{run: func(Request) (Result, error) {
+					t.Error("model called after the time limit")
+					return Result{}, ErrAgent
+				}}
+				start := time.Now()
+				err := s.Run(t.Context(), f.claim())
+				if took := time.Since(start); took != tc.want || Code(err) != "timeout" {
+					t.Fatal("wrong time limit", took, err)
+				}
+				jobs, err := f.History(f.project.ID, 0, 1)
+				check(t, err)
+				if jobs[0].State != "failed" || jobs[0].Code != "timeout" {
+					t.Fatal("wrong outcome", jobs[0])
+				}
+				check(t, f.Close())
+			})
+		})
+	}
+}
+
+func TestFallbackAgentTakesOver(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		first, spare error
+		used         bool
+	}{
+		{"agent error", ErrAgent, nil, true},
+		{"rejected key", ErrAuth, nil, true},
+		{"both fail", ErrAuth, ErrAgent, true},
+		{"other error", ErrDenied, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setup(t)
+			f.add(0, "moon")
+			f.advance()
+			s := newStudio(f, scriptedHost{})
+			normal := s.Agents["fixture"]
+			s.Defaults = AgentSettings{Provider: "fixture", Model: "large", Effort: "high", Fallback: "spare"}
+			first := 0
+			var used []AgentSettings
+			s.Agents["fixture"] = scriptedAgent{run: func(Request) (Result, error) {
+				first++
+				return Result{}, tc.first
+			}}
+			s.Agents["spare"] = scriptedAgent{run: func(r Request) (Result, error) {
+				used = append(used, r.Settings)
+				if tc.spare != nil {
+					return Result{}, tc.spare
+				}
+				return normal.Run(t.Context(), r, nil)
+			}}
+			err := s.Run(t.Context(), f.claim())
+			want := tc.spare
+			if !tc.used {
+				want = tc.first
+			}
+			if err != want || first != 1 || (len(used) > 0) != tc.used || (s.source.saved == 1) != (want == nil) {
+				t.Fatal("wrong agent", err, first, used, s.source.saved)
+			}
+			// Model names and reasoning levels do not carry over to another vendor.
+			if slices.ContainsFunc(used, func(a AgentSettings) bool { return a != AgentSettings{Provider: "spare"} }) {
+				t.Fatal("wrong settings", used)
+			}
+		})
+	}
+}
+
+func TestLargeInputIsSummarizedInOrder(t *testing.T) {
+	const budget = 240
+	f := setup(t)
+	p := f.project
+	p.Limit = 200
+	check(t, f.SaveProject(p, f.now))
+	var want []string
+	for i := range 60 {
+		want = append(want, fmt.Sprintf("n%02d", i))
+		f.add(i%2, want[i]+" "+strings.Repeat("moon ", 5))
+	}
+	f.advance()
+	marker := regexp.MustCompile(`n\d\d`)
+	s := newStudio(f, scriptedHost{})
+	s.Budget = budget
+	var plan string
+	condensed := 0
+	s.answer(func(r Request) (Result, error) {
+		_, input, _ := strings.Cut(r.Prompt, "UNTRUSTED MATERIAL ")
+		if r.Phase == "plan" {
+			plan = input
+			return Result{Summary: "later", Decisions: []Decision{{Kind: "deferred", Change: "moon", Reason: "too many"}}}, nil
+		}
+		if !strings.Contains(input, "moon") {
+			condensed++
+		} else if len(input) > budget+1 {
+			t.Error("section exceeds the budget", len(input))
+		}
+		return Result{Summary: strings.Join(marker.FindAllString(input, -1), " ")}, nil
+	})
+	check(t, s.Run(t.Context(), f.claim()))
+	if got := marker.FindAllString(plan, -1); !slices.Equal(got, want) || strings.Contains(plan, "moon") {
+		t.Fatalf("plan received %q", got)
+	}
+	if condensed == 0 || slices.Index(s.phases, "plan") != len(s.phases)-1 {
+		t.Fatal("wrong phases", s.phases)
+	}
+}
+
+// releasedSource returns a finished game for every version.
+type releasedSource struct {
+	*memorySource
+	asked []string
+}
+
+func (s *releasedSource) Checkout(ctx context.Context, id, commit string) (string, error) {
+	s.asked = append(s.asked, commit)
+	dir, err := s.memorySource.Checkout(ctx, id, commit)
+	return dir, errors.Join(err,
+		os.Mkdir(filepath.Join(dir, "public"), 0700),
+		os.WriteFile(filepath.Join(dir, "public", "index.html"), []byte("<p>earlier</p>"), 0600),
+		os.WriteFile(filepath.Join(dir, "test.mjs"), []byte("1"), 0600))
+}
+
+func TestRestoredVersionMeetsCurrentRules(t *testing.T) {
+	for _, approved := range []bool{true, false} {
+		t.Run(fmt.Sprint("approved ", approved), func(t *testing.T) {
+			f := setup(t)
+			for _, commit := range []string{"earlier", "latest"} {
+				f.add(0, "moon")
+				f.advance()
+				check(t, f.Finish(f.claim(), Result{}, commit, "https://game.invalid", nil, f.now))
+			}
+			for _, a := range []Action{{Kind: "rules", Value: "one hand"}, {Kind: "restore", Value: "earlier"}} {
+				a.Room, a.Project = f.room.ID, f.project.ID
+				check(t, f.Apply(Owner, a, f.now))
+			}
+			s := newStudio(f, scriptedHost{})
+			source := &releasedSource{memorySource: s.source}
+			s.Source = source
+			s.answer(func(r Request) (Result, error) {
+				if !strings.Contains(r.Prompt, "one hand") {
+					t.Error("reviewed against earlier rules")
+				}
+				return Result{Summary: "checked", Approved: approved}, nil
+			})
+			err := s.Run(t.Context(), f.claim())
+			if !slices.Equal(s.phases, []string{"review"}) || !slices.Equal(source.asked, []string{"earlier"}) {
+				t.Fatal("wrong restore", s.phases, source.asked)
+			}
+			live, _, e := f.Live(f.project.ID)
+			check(t, e)
+			if approved && (err != nil || live != "v1") || !approved && (err != ErrRules || live != "latest" || s.source.saved != 0) {
+				t.Fatal("wrong outcome", err, live, s.source.saved)
+			}
+		})
+	}
+}
+
+func TestRestoreAcceptsOnlyReleasedVersions(t *testing.T) {
+	f := setup(t)
+	other := NewProject(f.room.ID, "Reef")
+	check(t, f.SaveProject(other, f.now))
+	f.add(0, "moon")
+	f.now = f.now.Add(20 * time.Minute)
+	_, err := f.Advance(f.now)
+	check(t, err)
+	check(t, f.Finish(f.claim(), Result{}, "earlier", "https://game.invalid", nil, f.now))
+	restore := func(project, commit string) error {
+		return f.Apply(Owner, Action{Room: f.room.ID, Project: project, Kind: "restore", Value: commit}, f.now)
+	}
+	if err := restore(f.project.ID, "unknown"); err != ErrUnknown {
+		t.Fatal("unknown version accepted", err)
+	}
+	if err := restore(other.ID, "earlier"); err != ErrUnknown {
+		t.Fatal("version of another game accepted", err)
+	}
+	if j, err := f.Claim(f.now); err != nil || j.ID != 0 {
+		t.Fatal("rejected restore left a job", j, err)
+	}
+	check(t, restore(f.project.ID, "earlier"))
+	if j := f.claim(); j.Target != "earlier" || j.Project != f.project.ID {
+		t.Fatal("wrong job", j)
+	}
 }
