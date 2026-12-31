@@ -1,6 +1,6 @@
 # Abyssal Co-op Game Builder · ACOGB
 
-[한국어](../README.md) · [Downloads](https://github.com/jujinkim/abyssal-coop-game-builder/releases) · [Privacy](privacy.md#en) · [Development](extensions.md)
+[한국어](../README.md) · [Downloads](https://github.com/jujinkim/abyssal-coop-game-builder/releases) · [Privacy](privacy.md#en) · [Development](extensions.md) · [Requirements](requirements.md#english)
 
 A group chat can keep building the same game. Participants talk about lunch, complain about work or ask for a boss fight. A future version might turn the cafeteria into a boss arena. The agent reads the current source and design, combines ideas from the latest collection, runs tests and checks the rules before publishing each update.
 
@@ -98,4 +98,4 @@ To be able to go back, stop the host and copy the whole data directory before up
 
 ## Build from source
 
-Use Go 1.26.12 and Node.js 22.20 with npm. Run `npm ci`, `npm run build:go`, `npm run check` and `go test ./...`. See [verification](verification.md) for opt-in container, browser and Worker tests. [GitHub Actions](../.github/workflows/ci.yml) runs them on every push and pull request, plus the default Go tests on macOS and Windows, without real accounts or secrets. The [MIT license](../LICENSE) covers ACOGB. Game licenses and repository visibility are separate decisions.
+Use Go 1.26.12 and Node.js 22.20 with npm. Run `npm ci`, `npm run build:go`, `npm run check` and `go test ./...`. See [requirements and state flow](requirements.md#english) for behavior that changes must preserve and [verification](verification.md) for opt-in container, browser and Worker tests. [GitHub Actions](../.github/workflows/ci.yml) runs them on every push and pull request, plus the default Go tests on macOS and Windows, without real accounts or secrets. The [MIT license](../LICENSE) covers ACOGB. Game licenses and repository visibility are separate decisions.

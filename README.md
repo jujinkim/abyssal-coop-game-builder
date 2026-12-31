@@ -68,6 +68,7 @@ Docker는 서버 PC에서 게임 개발에 사용합니다. **참여자는 설�
 | [개인정보 처리 안내](docs/privacy.md) | 수집 범위, 처리 위치, 보관과 철회 · 한국어 / English |
 | [확장 가이드](docs/extensions.md) | Go 인터페이스, JSON Lines v1, 게임 API, 배포 어댑터 |
 | [외부 봇 API](docs/bridge.md) | 채널별 키, 대화·버튼 전달, 공지 수신, Node.js 예제 |
+| [요구사항과 상태 흐름](docs/requirements.md) | 역할, 지켜야 할 동작과 테스트, 작업·배포 상태도, 알려진 한계 |
 | [검증 기록](docs/verification.md) | 로컬 증거, 실행 명령, 실제 방 검증 절차 |
 | [기여 지침](AGENTS.md) | 소스 구조와 안전한 테스트 방법 |
 

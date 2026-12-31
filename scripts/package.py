@@ -20,7 +20,7 @@ EPOCH = int(os.environ.get("SOURCE_DATE_EPOCH", time.time()))
 DOCUMENTS = (
     "README.md", "LICENSE", "AGENTS.md", "docs/install.md", "docs/operations.md",
     "docs/privacy.md", "docs/extensions.md", "docs/en.md", "docs/verification.md",
-    "docs/bridge.md", "docs/bridge-room.png", "examples/bridge.mjs",
+    "docs/requirements.md", "docs/bridge.md", "docs/bridge-room.png", "examples/bridge.mjs",
     "docs/setup.png", "docs/discord-invite.png", "docs/dashboard.png",
 )
 

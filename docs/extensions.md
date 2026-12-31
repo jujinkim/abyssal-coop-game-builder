@@ -1,6 +1,6 @@
 # 확장 가이드 · Extension contracts
 
-진입점은 `cmd/acogb`입니다. `internal/core/model.go`가 Go 계약을 정의하고 `internal/app`에서 어댑터를 연결합니다. 게임 코드와 채팅에는 어댑터 등록, 모델 인증, 명령 인자와 배포 설정을 바꿀 권한이 없습니다.
+진입점은 `cmd/acogb`입니다. `internal/core/model.go`가 Go 계약을 정의하고 `internal/app`에서 어댑터를 연결합니다. 게임 코드와 채팅에는 어댑터 등록, 모델 인증, 명령 인자와 배포 설정을 바꿀 권한이 없습니다. 바꾸면 안 되는 동작과 작업 상태는 [요구사항과 상태 흐름](requirements.md)에 있습니다.
 
 | 계약 | 구현과 책임 |
 | --- | --- |
