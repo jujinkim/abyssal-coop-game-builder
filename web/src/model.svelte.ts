@@ -268,7 +268,7 @@ export function label(code?: string) {
     'custom-runner-missing': ['지정한 Docker 이미지가 없습니다', 'Custom Docker image missing'],
     deployment: ['배포', 'Deployment'],
     deploy: ['배포 실패', 'Deploy failed'],
-    rollback: ['이전 배포 복구 실패', 'Rollback failed'],
+    rollback: ['배포 되돌리기 실패', 'Rollback failed'],
     invalid: ['입력값과 중복 이름을 확인하세요', 'Check fields and duplicate names'],
     empty: ['선택한 기간에 대화가 없습니다.', 'No messages in this range.'],
     changed: ['상태가 바뀌었습니다. 다시 확인하세요.', 'State changed. Refresh and try again.'],

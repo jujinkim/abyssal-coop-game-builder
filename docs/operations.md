@@ -102,7 +102,7 @@ Discord에서는 `!`, Telegram에서는 `/`를 사용합니다. `|`는 입력에
 
 ## 배포와 백업
 
-기본 배포는 게임별 `acogb-game-<게임 ID>` Worker와 Static Assets, SQLite Durable Objects입니다. [Workers 한도](https://developers.cloudflare.com/workers/platform/limits/)를 기준으로 파일 개수와 크기를 검사하고 Wrangler 사전 검사를 실행합니다. 실제 서비스 부하, 요청당 CPU, 저장소와 일일 요청량은 Cloudflare에서 따로 확인하세요.
+기본 배포는 게임별 `acogb-game-<게임 ID>` Worker와 Static Assets, SQLite Durable Objects입니다. [Workers 한도](https://developers.cloudflare.com/workers/platform/limits/)를 기준으로 파일 개수와 크기를 검사하고 Wrangler 사전 검사를 실행합니다. 첫 배포에 실패하면 새로 만든 Worker와 그 저장 상태를 지웁니다. 실제 서비스 부하, 요청당 CPU, 저장소와 일일 요청량은 Cloudflare에서 따로 확인하세요.
 
 **게임 설정 → 에이전트·배포·비공개 백업**에서 개인 서버를 선택할 수 있습니다. [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/)을 만들고 같은 PC에서 `cloudflared` 커넥터를 실행합니다. 공개 호스트 이름에 `game.example.org`처럼 도메인만 입력하고 게임마다 다른 포트를 지정하세요. 예를 들어 4050이면 Tunnel의 서비스는 `http://127.0.0.1:4050`입니다. 데몬은 루프백 원본 서버만 엽니다. 공개 주소가 실제로 연결되는지 별도로 확인하세요. 호스팅 변경 시 이전 배포 자원은 운영자가 정리해야 합니다.
 
@@ -140,7 +140,7 @@ Discord에서는 `!`, Telegram에서는 `/`를 사용합니다. `|`는 입력에
 | `auth`, `agent` | 키, 모델 권한, 추론 옵션, API 한도를 확인합니다. 에이전트 응답 형식이 잘못되어도 실패할 수 있습니다. |
 | `sandbox` | Docker 실행 여부, 디스크와 메모리, 마운트 권한을 확인하고 실행 이미지를 다시 준비합니다. |
 | `source`, `build`, `rules` | Git 설치와 쓰기 권한, 게임 파일과 테스트, 배포 제약이나 절대 규칙을 점검합니다. |
-| `deploy`, `rollback` | 기존 플레이 링크와 로컬 성공 커밋을 대조합니다. 배포 계정, Worker 로그, Tunnel 포트 확인 후 성공 버전을 복원하세요. |
+| `deploy`, `rollback` | 기존 플레이 링크와 로컬 성공 커밋을 대조합니다. 배포 계정, Worker 로그, Tunnel 포트 확인 후 성공 버전을 복원하세요. 첫 배포에서 `rollback`이 나오면 Cloudflare **Workers & Pages**에 `acogb-game-<게임 ID>`가 남았는지 보고 직접 지웁니다. |
 | `newer-data` | 더 새로운 버전에서 사용한 데이터입니다. 최신 버전을 설치하세요. |
 | `unavailable`로 시작 실패 | 데이터 폴더의 `daemon.log`에서 `start failed` 뒤의 코드를 확인합니다. |
 | 배포 `unavailable` | 호스트의 인터넷 연결과 [Cloudflare 상태](https://www.cloudflarestatus.com/), 게임 링크를 확인합니다. 로그인이나 토큰을 바꿀 필요는 없습니다. |

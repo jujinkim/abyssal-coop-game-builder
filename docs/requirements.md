@@ -161,13 +161,13 @@ sequenceDiagram
   end
   opt Deploy부터 Finish 사이에 실패
     E->>G: SetLive, 옮겼다면 이전 커밋으로
-    E->>H: Rollback, 이전 버전
+    E->>H: Rollback, 이전 버전으로<br/>첫 버전이면 삭제
   end
 ```
 
 ## 요구사항
 
-† 표시한 테스트는 `ACOGB_CONTAINER_TEST=1`이 있어야 실행됩니다. 명령은 [검증 기록](verification.md#재현)에 있습니다.
+† 표시한 테스트는 `ACOGB_CONTAINER_TEST=1`, ‡ 표시한 테스트는 `ACOGB_WORKER_TEST=1`이 있어야 실행됩니다. 명령은 [검증 기록](verification.md#재현)에 있습니다.
 
 ### 동의와 수집
 
@@ -227,6 +227,8 @@ sequenceDiagram
 | D2 | 상태 검사를 통과한 버전만 공개 버전으로 기록합니다. 실패하면 이전 버전으로 되돌리고, 되돌리기도 실패하면 `rollback` 오류로 알립니다. | `run.promote` | `TestFailedReleaseRestoresThePreviousVersion`, `TestTwoPlatformsTwoReleases`† |
 | D3 | 배포에 성공했던 버전만 복원합니다. 복원도 현재 규칙의 검토와 테스트를 거쳐 새로 배포합니다. | `restore`, `run.work` | `TestRestoreAcceptsOnlyReleasedVersions`, `TestRestoredVersionMeetsCurrentRules`, `TestTwoPlatformsTwoReleases`† |
 | D4 | 게임이 배포 설정, 심볼릭 링크, 비밀값을 넣을 수 없습니다. | `Inspect`, `Workers.stage` | `TestIsolatedGitAndExport`, `TestWorkerPackage` |
+| D5 | 첫 배포에 실패하면 그 게임의 Worker를 지웁니다. 배포에 성공한 적이 있는 게임의 Worker는 지우지 않습니다. | `Workers.Rollback` | `TestFailedFirstReleaseRemovesItsWorker`, `TestReleasedWorkerIsNeverRemoved`, `TestWranglerRemovesOnlyTheGameWorker`‡ |
+| D6 | 새 주소가 열릴 시간을 주려고 첫 배포의 상태 검사는 약 2분까지 기다립니다. | `Workers.Healthy` | `TestNewAddressGetsTimeToAnswer` |
 
 ### 권한
 
@@ -259,8 +261,7 @@ sequenceDiagram
 
 ## 알려진 한계
 
-- Workers에 처음 배포한 버전이 상태 검사에 실패하면 되돌릴 버전이 없습니다. 게임은 실패로 기록하지만 해당 Worker는 남습니다.
-- Workers 배포 도중 서버가 강제로 꺼지면 새 버전이 공개된 채 이전 버전으로 기록될 수 있습니다. 재시작 후 같은 작업을 다시 실행해 배포에 성공하면 맞춰집니다. 개인 서버는 시작할 때 기록된 버전을 다시 띄웁니다.
+- Workers 배포 도중 서버가 강제로 꺼지면 새 버전이 공개된 채 이전 버전으로 기록되거나, 첫 버전이면 기록 없이 남을 수 있습니다. 재시작 후 같은 작업을 다시 실행해 배포에 성공하면 맞춰집니다. 개인 서버는 시작할 때 기록된 버전을 다시 띄웁니다.
 
 <a id="english"></a>
 
@@ -273,9 +274,9 @@ This page lists the behavior that code changes must preserve, with the code and 
 - **Input.** Only messages written after opting in are collected. They are filtered and encrypted before storage. Withdrawal and unlinking delete unprocessed input at once. A finished job deletes its input whether it succeeded or failed.
 - **Jobs.** Each game runs one job at a time. Collection windows that pass meanwhile become one follow-up job. A withdrawal, unlinked chat, disabled collection setting or paused game stops the model call and the vote, discards the result and queues the remaining input. Docker faults and shutdowns also queue the job again. A rule edit lets the job continue but requires a new review. The time limit ends the model call and fails the job.
 - **Votes.** All questions in a job share 180 seconds. The last vote per account counts. The recommendation wins ties it is part of, silence and failed delivery to every chat.
-- **Releases.** `Store.Seal` is the point of no return. Changes before it stop the job or force another review. Changes after it are stored immediately and apply to the next version. A version is recorded as live only after its health check. Otherwise the previous version is restored. Restoring an earlier version by hand accepts only released versions and repeats the tests and review with current rules.
+- **Releases.** `Store.Seal` is the point of no return. Changes before it stop the job or force another review. Changes after it are stored immediately and apply to the next version. A version is recorded as live only after its health check. Otherwise the previous version is restored. A failed first release on Workers is deleted, because there is nothing to restore. Restoring an earlier version by hand accepts only released versions and repeats the tests and review with current rules.
 - **Access.** Remote requests cannot change models, hosting or credentials. Redelivered requests apply once.
 
-Tests marked † need `ACOGB_CONTAINER_TEST=1`.
+Tests marked † need `ACOGB_CONTAINER_TEST=1`. Tests marked ‡ need `ACOGB_WORKER_TEST=1`.
 
-**Known limits.** If the first version of a game on Workers fails its health check, there is nothing to restore and that Worker stays online. If the host is killed during a Workers deployment, the new version can stay public while the previous one is on record, until the repeated job deploys successfully. A private server starts the recorded version again.
+**Known limits.** If the host is killed during a Workers deployment, the new version can stay public while the previous one, or none, is on record, until the repeated job deploys successfully. A private server starts the recorded version again.

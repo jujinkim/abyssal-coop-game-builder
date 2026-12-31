@@ -9,12 +9,16 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -160,6 +164,150 @@ func TestWorkerPackage(t *testing.T) {
 	must(t, os.WriteFile(filepath.Join(work, "public", "_headers"), []byte("override"), 0600))
 	if _, err = w.stage(rel); err == nil {
 		t.Fatal("trusted config replaced")
+	}
+}
+
+// fakeWrangler installs a shell script as Wrangler. It returns the adapter and
+// a function that lists the arguments of every call.
+func fakeWrangler(t *testing.T, script string) (Workers, func() []string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX CLI fixture")
+	}
+	dir := t.TempDir()
+	bin, calls := filepath.Join(dir, "wrangler"), filepath.Join(dir, "calls")
+	must(t, os.WriteFile(bin, []byte("#!/bin/sh\necho \"$@\" >> '"+calls+"'\n"+script+"\n"), 0700))
+	return Workers{Wrangler: Wrangler{Bin: bin, Account: "fixture", Token: "synthetic-token", Scratch: t.TempDir()}}, func() []string {
+		data, err := os.ReadFile(calls)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		must(t, err)
+		return strings.Split(strings.TrimSpace(string(data)), "\n")
+	}
+}
+func TestFailedFirstReleaseRemovesItsWorker(t *testing.T) {
+	p := core.NewProject("local", "Mushrooms")
+	target := `grep -q '"name":"` + WorkerName(p.ID) + `"' wrangler.jsonc || exit 9` + "\n"
+	const missing = "echo 'This Worker does not exist on your account. [code: 10007]' >&2; exit 1"
+	for name, tc := range map[string]struct {
+		script string
+		calls  int
+		want   error
+	}{
+		"removed":            {"exit 0", 1, nil},
+		"never created":      {missing, 1, nil},
+		"brief outage":       {"[ -f ../retry ] && exit 0; touch ../retry; exit 1", 2, nil},
+		"removed on failure": {"[ -f ../retry ] && { " + missing + "; }; touch ../retry; exit 1", 2, nil},
+		"lasting outage":     {"echo 'oops [code: 1000]' >&2; exit 1", 3, core.ErrDeploy},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, calls := fakeWrangler(t, target+tc.script)
+			synctest.Test(t, func(t *testing.T) {
+				if err := w.Rollback(t.Context(), core.Release{Project: p, Commit: strings.Repeat("a", 40)}); err != tc.want {
+					t.Error("wrong result", err)
+				}
+			})
+			want := slices.Repeat([]string{"delete --config wrangler.jsonc --force"}, tc.calls)
+			if got := calls(); !slices.Equal(got, want) {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+			if left, _ := filepath.Glob(filepath.Join(w.Scratch, "remove-*")); len(left) != 0 {
+				t.Fatal("temporary files left behind", left)
+			}
+		})
+	}
+	t.Run("no account", func(t *testing.T) {
+		w, calls := fakeWrangler(t, "exit 0")
+		w.Account = ""
+		must(t, w.Rollback(t.Context(), core.Release{Project: p}))
+		if got := calls(); got != nil {
+			t.Fatal("changed an account nobody selected", got)
+		}
+	})
+}
+func TestReleasedWorkerIsNeverRemoved(t *testing.T) {
+	g, p, work := source(t)
+	earlier, err := g.Save(t.Context(), p.ID, work, "", "First")
+	must(t, err)
+	w, calls := fakeWrangler(t, "exit 1")
+	w.Source = g
+	if err := w.Rollback(t.Context(), core.Release{Project: p, Commit: strings.Repeat("a", 40), Previous: earlier}); err == nil {
+		t.Fatal("failed restore reported as a success")
+	}
+	if got := calls(); len(got) != 1 || !strings.HasPrefix(got[0], "deploy ") {
+		t.Fatal("expected one attempt to deploy the earlier version", got)
+	}
+}
+
+// The real Wrangler must delete exactly this game's Worker and report a missing
+// one in the form the adapter recognizes.
+func TestWranglerRemovesOnlyTheGameWorker(t *testing.T) {
+	if os.Getenv("ACOGB_WORKER_TEST") != "1" {
+		t.Skip("Wrangler integration")
+	}
+	real, err := filepath.Abs("../../node_modules/.bin/wrangler")
+	must(t, err)
+	p := core.NewProject("local", "Mushrooms")
+	exists := true
+	var changes []string
+	api := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Type", "application/json")
+		if r.Method != "GET" {
+			changes = append(changes, r.Method+" "+r.URL.Path)
+			if !exists {
+				rw.WriteHeader(404)
+				io.WriteString(rw, `{"success":false,"errors":[{"code":10007,"message":"This Worker does not exist on your account."}],"messages":[],"result":null}`)
+				return
+			}
+			exists = false
+		}
+		io.WriteString(rw, `{"success":true,"errors":[],"messages":[],"result":[],"result_info":{"page":1,"per_page":100,"count":0,"total_count":0,"total_pages":1}}`)
+	}))
+	defer api.Close()
+	w, _ := fakeWrangler(t, "CLOUDFLARE_API_BASE_URL='"+api.URL+"' exec '"+real+"' \"$@\"")
+	ctx, end := context.WithTimeout(t.Context(), 50*time.Second)
+	defer end()
+	for range 2 {
+		must(t, w.Rollback(ctx, core.Release{Project: p}))
+	}
+	request := "DELETE /accounts/fixture/workers/workers/" + WorkerName(p.ID)
+	if !slices.Equal(changes, []string{request, request}) {
+		t.Fatal("unexpected changes", changes)
+	}
+}
+
+type answers func(*http.Request) (*http.Response, error)
+
+func (f answers) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestNewAddressGetsTimeToAnswer(t *testing.T) {
+	commit := strings.Repeat("a", 40)
+	old := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = old })
+	for _, tc := range []struct {
+		previous string
+		after    time.Duration
+		want     error
+	}{
+		{"", 90 * time.Second, nil},
+		{"", time.Hour, core.ErrDeploy},
+		{strings.Repeat("b", 40), 10 * time.Second, nil},
+		{strings.Repeat("b", 40), 90 * time.Second, core.ErrDeploy},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			http.DefaultTransport = answers(func(*http.Request) (*http.Response, error) {
+				if time.Since(start) < tc.after {
+					return &http.Response{StatusCode: 404, Body: http.NoBody}, nil
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(commit))}, nil
+			})
+			err := Workers{}.Healthy(t.Context(), core.Release{Commit: commit, Previous: tc.previous, URL: "https://game.invalid"})
+			if took := time.Since(start); err != tc.want || took > 3*time.Minute {
+				t.Error("wrong wait", tc, err, took)
+			}
+		})
 	}
 }
 func TestTunnelLoopback(t *testing.T) {

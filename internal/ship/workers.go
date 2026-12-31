@@ -145,6 +145,9 @@ type Workers struct {
 	Deny   []string
 }
 
+// Cloudflare's codes for a Worker that does not exist.
+var missingWorker = regexp.MustCompile(`\[code: (10007|10090)\]`)
+
 func WorkerName(pid string) string { return "acogb-game-" + pid }
 func (w Workers) stage(rel core.Release) (string, error) {
 	if !core.ValidID.MatchString(rel.Project.ID) || rel.Project.Hosting != core.Workers {
@@ -243,8 +246,46 @@ func CheckURL(ctx context.Context, origin, commit string) error {
 	return nil
 }
 func (w Workers) Healthy(ctx context.Context, rel core.Release) error {
-	for i := 0; i < 7; i++ {
+	tries := 7
+	if rel.Previous == "" {
+		// A new workers.dev address can take about a minute to answer.
+		tries = 40
+	}
+	for range tries {
 		if CheckURL(ctx, rel.URL, rel.Commit) == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(3 * time.Second):
+		}
+	}
+	return core.ErrDeploy
+}
+
+// remove deletes a game's Worker together with its stored game state. Only call
+// it for a game that was never released. A missing Worker counts as removed
+// because the deployment may have failed before creating one.
+func (w Workers) remove(ctx context.Context, pid string) error {
+	if w.Account == "" {
+		return nil // Deploy publishes nothing without an account.
+	}
+	if !core.ValidID.MatchString(pid) {
+		return core.ErrInvalid
+	}
+	dir, err := os.MkdirTemp(w.Scratch, "remove-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	if err = WriteJSON(filepath.Join(dir, "wrangler.jsonc"), map[string]string{"name": WorkerName(pid)}); err != nil {
+		return err
+	}
+	for range 3 {
+		_, err = w.Command(ctx, dir, "delete", "--config", "wrangler.jsonc", "--force").Output()
+		var exit *exec.ExitError
+		if err == nil || errors.As(err, &exit) && missingWorker.Match(exit.Stderr) {
 			return nil
 		}
 		select {
@@ -257,7 +298,7 @@ func (w Workers) Healthy(ctx context.Context, rel core.Release) error {
 }
 func (w Workers) Rollback(ctx context.Context, rel core.Release) error {
 	if rel.Previous == "" {
-		return nil
+		return w.remove(ctx, rel.Project.ID)
 	}
 	path, err := w.Source.Checkout(ctx, rel.Project.ID, rel.Previous)
 	if err != nil {

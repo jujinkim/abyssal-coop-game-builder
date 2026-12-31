@@ -423,31 +423,38 @@ func TestSettingsFormKeepsLaterPause(t *testing.T) {
 }
 
 func TestFailedReleaseRestoresThePreviousVersion(t *testing.T) {
-	for name, tc := range map[string]struct{ rollback, want error }{
-		"restored":       {nil, ErrDeploy},
-		"restore failed": {ErrUnavailable, ErrRollback},
+	for name, tc := range map[string]struct {
+		previous       string
+		rollback, want error
+	}{
+		"restored":                    {"earlier", nil, ErrDeploy},
+		"restore failed":              {"earlier", ErrUnavailable, ErrRollback},
+		"first version removed":       {"", nil, ErrDeploy},
+		"first version still present": {"", ErrUnavailable, ErrRollback},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := setup(t)
 			f.add(0, "moon")
 			f.advance()
-			check(t, f.Finish(f.claim(), Result{}, "earlier", "https://game.invalid", nil, f.now))
-			f.add(0, "sun")
-			f.advance()
+			if tc.previous != "" {
+				check(t, f.Finish(f.claim(), Result{}, tc.previous, "https://game.invalid", nil, f.now))
+				f.add(0, "sun")
+				f.advance()
+			}
 			var restored []string
 			s := newStudio(f, scriptedHost{healthy: ErrDeploy, rollback: func(r Release) error {
 				restored = append(restored, r.Previous)
 				return tc.rollback
 			}})
 			err := s.Run(t.Context(), f.claim())
-			if err != tc.want || !slices.Equal(restored, []string{"earlier"}) {
+			if err != tc.want || !slices.Equal(restored, []string{tc.previous}) {
 				t.Fatal("wrong recovery", err, restored)
 			}
 			jobs, err := f.History(f.project.ID, 0, 1)
 			check(t, err)
 			live, _, err := f.Live(f.project.ID)
 			check(t, err)
-			if live != "earlier" || jobs[0].State != "failed" || jobs[0].Code != tc.want.Error() || len(s.notices) != 1 || !strings.Contains(s.notices[0], tc.want.Error()) {
+			if live != tc.previous || jobs[0].State != "failed" || jobs[0].Code != tc.want.Error() || len(s.notices) != 1 || !strings.Contains(s.notices[0], tc.want.Error()) {
 				t.Fatal("wrong outcome", live, jobs[0], s.notices)
 			}
 		})
