@@ -66,6 +66,7 @@ type App struct {
 	pair                    Pair
 	receipts                map[string]Pair
 	lastSync                int64
+	cloudHistory            string // version of the ended jobs the dashboard holds
 	signal                  chan struct{}
 	syncNow                 chan struct{}
 	probe                   chan struct{}

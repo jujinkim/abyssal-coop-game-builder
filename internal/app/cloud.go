@@ -3,6 +3,8 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -25,13 +27,34 @@ type accessRoom struct {
 	Interval int         `json:"interval"`
 }
 
-func (a *App) cloudBody(c Config, ack []string) ([]byte, error) {
+func ended(j core.Job) bool { return j.Ended > 0 }
+
+// historyVersion names the ended jobs of all games. They never change, but make
+// up nearly all of the state, so they are sent again only when others join them.
+func historyVersion(rooms []core.RoomStatus) (string, error) {
+	hash := sha256.New()
+	out := json.NewEncoder(hash)
+	for _, r := range rooms {
+		for _, p := range r.Projects {
+			jobs := slices.DeleteFunc(slices.Clone(p.Jobs), func(j core.Job) bool { return !ended(j) })
+			if err := out.Encode([]any{p.ID, jobs}); err != nil {
+				return "", err
+			}
+		}
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+// cloudBody returns the state to send. It is partial, without the ended jobs, if
+// the dashboard already holds the current version of them.
+func (a *App) cloudBody(c Config, ack []string, held string) (data []byte, partial bool, err error) {
 	if c.Revoke != "" {
-		return json.Marshal(map[string]any{
+		data, err = json.Marshal(map[string]any{
 			"snapshot": map[string]any{"rooms": []core.RoomStatus{}, "health": core.Health{}},
 			"access":   map[string]any{"rooms": []accessRoom{}, "admins": []string{}},
 			"ack":      []string{"first-" + c.Revoke},
 		})
+		return data, false, err
 	}
 	if ack == nil {
 		ack = []string{}
@@ -49,22 +72,23 @@ func (a *App) cloudBody(c Config, ack []string) ([]byte, error) {
 		}
 		preview := core.RoomStatus{Room: core.Room{ID: h.Room, Language: c.Language, Name: name}, Projects: []core.Status{}}
 		route := accessRoom{ID: h.Room, Language: c.Language, Links: []core.Link{h.Link}}
-		return json.Marshal(map[string]any{
+		data, err = json.Marshal(map[string]any{
 			"snapshot": map[string]any{"rooms": []core.RoomStatus{preview}, "health": core.Health{Docker: docker}},
 			"access":   map[string]any{"rooms": []accessRoom{route}, "admins": []string{h.Actor}, "setupRoom": h.Room, "setupError": issue},
 			"ack":      ack,
 		})
+		return data, false, err
 	}
 	snapshots, err := a.Store.Snapshot(true)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	routes := []accessRoom{}
 	shared := []core.RoomStatus{}
 	for _, rs := range snapshots {
 		r, err := a.Store.Room(rs.ID)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		// Custom bot credentials never confer dashboard access. The cloud
 		// monitor can only deliver to the two native, verified providers.
@@ -101,44 +125,82 @@ func (a *App) cloudBody(c Config, ack []string) ([]byte, error) {
 				p.Jobs = p.Jobs[:min(keep, len(p.Jobs))]
 			}
 		}
-		data, err := json.Marshal(map[string]any{
-			"snapshot": map[string]any{"rooms": snapshots, "health": health},
-			"access":   map[string]any{"rooms": routes, "admins": c.Admins}, "ack": ack})
+		version, err := historyVersion(snapshots)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		if len(data) < 1450000 {
-			return data, nil
+		body := map[string]any{
+			"snapshot": map[string]any{"rooms": snapshots, "health": health},
+			"access":   map[string]any{"rooms": routes, "admins": c.Admins}, "ack": ack, "history": version}
+		data, err = json.Marshal(body)
+		if err != nil {
+			return nil, false, err
 		}
+		if len(data) >= 1450000 {
+			continue
+		}
+		if version != held {
+			return data, false, nil
+		}
+		for i := range snapshots {
+			for j := range snapshots[i].Projects {
+				p := &snapshots[i].Projects[j]
+				p.Jobs = slices.DeleteFunc(p.Jobs, ended)
+			}
+		}
+		body["partial"] = true
+		data, err = json.Marshal(body)
+		return data, true, err
 	}
-	return nil, core.ErrInvalid
+	return nil, false, core.ErrInvalid
 }
-func (a *App) syncCloud(ctx context.Context, c Config, ack []string) ([]string, error) {
-	if !strings.HasPrefix(c.Dashboard, "https://acogb-dash-"+a.Instance+".") || !strings.HasSuffix(c.Dashboard, ".workers.dev") {
-		return ack, core.ErrInvalid
-	}
-	data, err := a.cloudBody(c, ack)
+
+type syncReply struct {
+	Actions []remoteAction `json:"actions"`
+	History string         `json:"history"`
+}
+
+func (a *App) sendState(ctx context.Context, c Config, ack []string, held string) (v syncReply, partial bool, err error) {
+	data, partial, err := a.cloudBody(c, ack, held)
 	if err != nil {
-		return ack, err
+		return v, partial, err
 	}
 	req, err := http.NewRequestWithContext(ctx, "POST", c.Dashboard+"/api/sync", bytes.NewReader(data))
 	if err != nil {
-		return ack, err
+		return v, partial, err
 	}
 	req.Header.Set("Authorization", "Bearer "+a.Store.Vault.Hash("sync"))
 	req.Header.Set("Content-Type", "application/json")
 	client := http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
-		return ack, core.ErrUnavailable
+		return v, partial, core.ErrUnavailable
 	}
 	defer resp.Body.Close()
-	var commands struct {
-		Actions []remoteAction `json:"actions"`
+	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&v) != nil {
+		return v, partial, core.ErrUnavailable
 	}
-	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&commands) != nil {
-		return ack, core.ErrUnavailable
+	return v, partial, nil
+}
+func (a *App) syncCloud(ctx context.Context, c Config, ack []string) ([]string, error) {
+	if !strings.HasPrefix(c.Dashboard, "https://acogb-dash-"+a.Instance+".") || !strings.HasSuffix(c.Dashboard, ".workers.dev") {
+		return ack, core.ErrInvalid
 	}
+	a.mu.RLock()
+	held := a.cloudHistory
+	a.mu.RUnlock()
+	reply, partial, err := a.sendState(ctx, c, ack, held)
+	if err == nil && partial && reply.History != held {
+		// The dashboard was replaced and no longer holds what was left out.
+		reply, _, err = a.sendState(ctx, c, ack, "")
+	}
+	if err != nil {
+		return ack, err
+	}
+	// A dashboard from before this scheme names no version and always gets it all.
+	a.mu.Lock()
+	a.cloudHistory = reply.History
+	a.mu.Unlock()
 	if c.Revoke != "" {
 		a.writes.Lock()
 		defer a.writes.Unlock()
@@ -154,7 +216,7 @@ func (a *App) syncCloud(ctx context.Context, c Config, ack []string) ([]string, 
 		a.lastSync = time.Now().Unix()
 	}
 	a.mu.Unlock()
-	return a.acceptCommands(c, commands.Actions), nil
+	return a.acceptCommands(c, reply.Actions), nil
 }
 func (a *App) syncLoop(ctx context.Context) {
 	tick := time.NewTicker(30 * time.Second)

@@ -166,7 +166,7 @@ func TestDockerStatusInSetupAndActiveSnapshots(t *testing.T) {
 	}
 	checkSnapshot := func() {
 		t.Helper()
-		raw, err := a.cloudBody(a.Config(), nil)
+		raw, _, err := a.cloudBody(a.Config(), nil, "")
 		must(t, err)
 		var body struct{ Snapshot struct{ Health core.Health } }
 		must(t, json.Unmarshal(raw, &body))

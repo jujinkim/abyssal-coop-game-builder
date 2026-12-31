@@ -1,7 +1,7 @@
 import { account, begin, callback, cookie, equal, member, read } from './auth.ts';
 import { allowedCommand, allowedSetup } from './policy.ts';
 import type { Lookups } from './auth.ts';
-import type { Access, Bots, Login, Snapshot, State, User } from './policy.ts';
+import type { Access, Bots, Job, Login, Snapshot, State, User } from './policy.ts';
 
 const respond = (data: unknown, status = 200) =>
   Response.json(data, {
@@ -31,39 +31,84 @@ async function parse<T>(req: Request, max: number): Promise<T> {
   }
   return JSON.parse(body + decoder.decode());
 }
+// Ended jobs never change but make up nearly all of the state. They are kept in
+// their own row, so the host can leave them out until another job ends.
+function takeEnded(snapshot: Snapshot) {
+  const ended: Record<string, Job[]> = {};
+  for (const room of snapshot.rooms)
+    for (const project of room.projects) {
+      const jobs = project.jobs ?? [];
+      ended[project.id] = jobs.filter((job) => job.ended > 0);
+      project.jobs = jobs.filter((job) => !(job.ended > 0));
+    }
+  return ended;
+}
+function restoreEnded(rooms: Snapshot['rooms'], history: string | null) {
+  const ended = JSON.parse(history ?? '{}') as Record<string, Job[]>;
+  for (const room of rooms)
+    for (const project of room.projects)
+      project.jobs = [...(project.jobs ?? []), ...(ended[project.id] ?? [])].sort(
+        (a, b) => b.id - a.id,
+      );
+}
 async function sync(req: Request, env: Env, now: number) {
   if (
     !env.SYNC_TOKEN ||
     !(await equal(req.headers.get('authorization') || '', 'Bearer ' + env.SYNC_TOKEN))
   )
     return fail(401, 'auth');
-  const data = await parse<{ snapshot: Snapshot; access: Access; ack: string[] }>(req, 1500000);
+  const data = await parse<{
+    snapshot: Snapshot;
+    access: Access;
+    ack: string[];
+    history?: string;
+    partial?: boolean;
+  }>(req, 1500000);
   if (
     !Array.isArray(data.snapshot?.rooms) ||
     !Array.isArray(data.access?.rooms) ||
     !Array.isArray(data.ack) ||
-    data.ack.length > 50
+    data.ack.length > 50 ||
+    (data.partial && !data.history)
   )
     return fail(400, 'invalid');
   const db = env.DB;
-  const statements = [
-    db
-      .prepare('INSERT OR REPLACE INTO current_state (id,seen,snapshot,access) VALUES (1,?,?,?)')
-      .bind(now, JSON.stringify(data.snapshot), JSON.stringify(data.access)),
-    db.prepare('DELETE FROM commands WHERE expires<=?').bind(now),
-  ];
+  const ended = data.partial ? undefined : takeEnded(data.snapshot);
+  const state = [now, JSON.stringify(data.snapshot), JSON.stringify(data.access)];
+  const statements = ended
+    ? [
+        db
+          .prepare('INSERT OR REPLACE INTO current_state (id,seen,snapshot,access) VALUES (1,?,?,?)')
+          .bind(...state),
+        db
+          .prepare('INSERT OR REPLACE INTO history (id,version,jobs) VALUES (1,?,?)')
+          .bind(data.history ?? '', JSON.stringify(ended)),
+      ]
+    : [
+        db
+          .prepare(
+            'UPDATE current_state SET seen=?,snapshot=?,access=? WHERE id=1 AND EXISTS (SELECT 1 FROM history WHERE version=?)',
+          )
+          .bind(...state, data.history),
+      ];
+  statements.push(db.prepare('DELETE FROM commands WHERE expires<=?').bind(now));
   if (data.ack.length)
     statements.push(
       db
         .prepare('DELETE FROM commands WHERE id IN (' + data.ack.map(() => '?').join(',') + ')')
         .bind(...data.ack),
     );
-  await db.batch(statements);
+  const [stored] = await db.batch(statements);
+  // Without the ended jobs this state is incomplete. The host sends it whole.
+  if (!stored.meta.changes) return respond({ actions: [], history: '' });
   const commands = await db
     .prepare('SELECT value FROM commands WHERE expires>? ORDER BY rowid LIMIT 50')
     .bind(now)
     .all<{ value: string }>();
-  return respond({ actions: commands.results.map((row) => JSON.parse(row.value)) });
+  return respond({
+    actions: commands.results.map((row) => JSON.parse(row.value)),
+    history: data.history,
+  });
 }
 async function handle(req: Request, env: Env) {
   const url = new URL(req.url);
@@ -91,7 +136,7 @@ async function handle(req: Request, env: Env) {
   const user = await read<User>(req, env, 'session');
   if (!user) return fail(401, 'auth');
   const state = await env.DB.prepare(
-    'SELECT snapshot,access,seen FROM current_state WHERE id=1',
+    'SELECT snapshot,access,seen,(SELECT jobs FROM history WHERE id=1) AS history FROM current_state WHERE id=1',
   ).first<State>();
   if (!state) return fail(503, 'unavailable');
   const access = JSON.parse(state.access) as Access;
@@ -117,6 +162,7 @@ async function handle(req: Request, env: Env) {
   }
   if (!visible.length) return fail(403, 'denied');
   if (req.method === 'GET' && path === '/api/state') {
+    restoreEnded(visible, state.history);
     const waiting = visible.filter((r) => r.waiting && r.role >= 2);
     if (waiting.length) {
       const requests = await env.DB.prepare(

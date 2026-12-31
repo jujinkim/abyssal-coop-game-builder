@@ -46,7 +46,7 @@ func TestBridgeAccessStaysLocal(t *testing.T) {
 	if len(info.Rooms) != 2 || !info.Rooms[0].Channels[base.Channel].Configured || info.Rooms[0].Channels[base.Channel].Connected || info.Enabled {
 		t.Fatal("bridge metadata")
 	}
-	body, err := a.cloudBody(a.Config(), nil)
+	body, _, err := a.cloudBody(a.Config(), nil, "")
 	must(t, err)
 	for _, s := range []string{cred.Token, cred.URL, solo.ID, solo.Name, base.Channel, "local-alias", `"platform":"bridge"`} {
 		if bytes.Contains(body, []byte(s)) {

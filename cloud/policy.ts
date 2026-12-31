@@ -23,10 +23,14 @@ export interface User {
 }
 export type Bots = Record<Platform, string>;
 export type Login = Record<Platform, { client: string; secret: string }>;
+export interface Job {
+  id: number;
+  ended: number;
+}
 export interface Snapshot {
   rooms: Array<{
     id: string;
-    projects: Array<{ id: string }>;
+    projects: Array<{ id: string; jobs?: Job[] }>;
     waiting?: {
       since: number;
       count: number;
@@ -41,6 +45,7 @@ export interface State {
   snapshot: string;
   access: string;
   seen: number;
+  history: string | null;
 }
 
 interface Permissions {

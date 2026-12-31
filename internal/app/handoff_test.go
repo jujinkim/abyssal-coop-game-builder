@@ -70,7 +70,7 @@ func TestPendingHandoffSurvivesRestartAndStartsExactlyOnce(t *testing.T) {
 	if a.configView()["handoff"] != "discord" {
 		t.Fatal("missing handoff view")
 	}
-	data, err := a.cloudBody(c, nil)
+	data, _, err := a.cloudBody(c, nil, "")
 	must(t, err)
 	var state struct {
 		Snapshot json.RawMessage
@@ -128,7 +128,7 @@ func TestPendingHandoffSurvivesRestartAndStartsExactlyOnce(t *testing.T) {
 			t.Fatal("bad first request left partial state")
 		}
 	}
-	body, err := host.cloudBody(host.Config(), nil)
+	body, _, err := host.cloudBody(host.Config(), nil, "")
 	must(t, err)
 	must(t, json.Unmarshal(body, &state))
 	if state.Access.SetupError != "invalid" {

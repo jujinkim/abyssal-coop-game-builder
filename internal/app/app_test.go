@@ -103,7 +103,7 @@ func TestPairOnlyChosenRoomAndRole(t *testing.T) {
 	}
 	p := core.NewProject(r.ID, "Garden")
 	must(t, a.Store.SaveProject(p, time.Now()))
-	data, e := a.cloudBody(a.Config(), nil)
+	data, _, e := a.cloudBody(a.Config(), nil, "")
 	must(t, e)
 	for _, bad := range []string{"81234567891", "local-bot-secret", "control.json"} {
 		if bytes.Contains(data, []byte(bad)) {

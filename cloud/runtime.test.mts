@@ -182,6 +182,63 @@ test('D1, authenticated heartbeat, OAuth, room actions and independent monitor',
     publicData.rooms.pop();
     accessRooms.pop();
     assert.equal((await sync('test-sync')).status, 200);
+    const job = (id: number, ended: number, summary: string) => ({ id, ended, result: { summary } });
+    const report = async (jobs: object[], body: object, name = 'Visible') =>
+      (
+        await request('sync', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer test-sync', 'content-type': 'application/json' },
+          body: JSON.stringify({
+            snapshot: { rooms: [{ id: 'r', name, projects: [{ id: 'p', jobs }] }], health: {} },
+            access: { admins: [], rooms: accessRooms },
+            ack: [],
+            ...body,
+          }),
+        })
+      ).json();
+    const shown = async () => {
+      const state = await request('state', { headers: { cookie: session } });
+      const [room] = (
+        (await state.json()) as { rooms: Array<{ name: string; projects: Array<{ jobs: object[] }> }> }
+      ).rooms;
+      return [room.name, ...room.projects[0].jobs];
+    };
+    const [first1, second2, running3] = [job(1, 50, 'one'), job(2, 60, 'two'), job(3, 0, '')];
+    assert.deepEqual(await report([running3, first1], { history: 'v1' }), {
+      actions: [],
+      history: 'v1',
+    });
+    assert.deepEqual(await shown(), ['Visible', running3, first1]);
+    assert.deepEqual(await report([job(3, 0, 'new')], { history: 'v1', partial: true }, 'Renamed'), {
+      actions: [],
+      history: 'v1',
+    });
+    assert.deepEqual(await shown(), ['Renamed', job(3, 0, 'new'), first1], 'ended jobs stay visible');
+    assert.deepEqual(await report([], { history: 'v2', partial: true }, 'Incomplete'), {
+      actions: [],
+      history: '',
+    });
+    assert.deepEqual(
+      await shown(),
+      ['Renamed', job(3, 0, 'new'), first1],
+      'incomplete state is not stored',
+    );
+    await report([second2], { history: 'v2' });
+    await report([job(1, 0, 'late')], { history: 'v2', partial: true });
+    assert.deepEqual(await shown(), ['Visible', second2, job(1, 0, 'late')], 'newest job first');
+    assert.deepEqual(await report([], { partial: true }), { error: 'invalid' });
+    assert.deepEqual(
+      await report([running3, second2], {}),
+      { actions: [] },
+      'older hosts get the old reply',
+    );
+    assert.deepEqual(await shown(), ['Visible', running3, second2]);
+    assert.equal((await sync('test-sync')).status, 200);
+    assert.equal(
+      (await db.prepare('SELECT jobs FROM history').first<{ jobs: string }>())!.jobs.includes('two'),
+      false,
+      'a full state replaces earlier jobs',
+    );
     for (const text of ['not-for-display', '123', 'synthetic-credential', 'Private']) {
       assert.equal(JSON.stringify(visible.rooms).includes(text), false);
     }
