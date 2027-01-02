@@ -366,6 +366,36 @@ func (x *run) promote(ctx context.Context, d DeploymentProvider, rel Release, re
 	}
 	return nil
 }
+
+// Recover puts the recorded version of a game back in public after the server
+// stopped in the middle of a release. A game without one goes offline.
+func (e *Engine) Recover(ctx context.Context, pid string) error {
+	p, err := e.Store.Project(pid)
+	if err != nil {
+		return err
+	}
+	live, url, err := e.Store.Live(pid)
+	if err != nil {
+		return err
+	}
+	d := e.Deploy[p.Hosting]
+	if d == nil {
+		return ErrDeploy
+	}
+	ctx, end := context.WithTimeout(ctx, 3*time.Minute)
+	defer end()
+	reset := e.Source.SetLive(ctx, pid, live)
+	rel := Release{Project: p, Commit: live, Previous: live, URL: url}
+	if live == "" || d.Healthy(ctx, rel) != nil {
+		if d.Rollback(ctx, rel) != nil {
+			return ErrRollback
+		}
+	}
+	if reset != nil {
+		return ErrSource
+	}
+	return nil
+}
 func (e *Engine) Run(ctx context.Context, j Job) error {
 	timeout := e.Timeout
 	if timeout <= 0 {

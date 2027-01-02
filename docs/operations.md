@@ -102,7 +102,7 @@ Discord에서는 `!`, Telegram에서는 `/`를 사용합니다. `|`는 입력에
 
 ## 배포와 백업
 
-기본 배포는 게임별 `acogb-game-<게임 ID>` Worker와 Static Assets, SQLite Durable Objects입니다. [Workers 한도](https://developers.cloudflare.com/workers/platform/limits/)를 기준으로 파일 개수와 크기를 검사하고 Wrangler 사전 검사를 실행합니다. 첫 배포에 실패하면 새로 만든 Worker와 그 저장 상태를 지웁니다. 실제 서비스 부하, 요청당 CPU, 저장소와 일일 요청량은 Cloudflare에서 따로 확인하세요.
+기본 배포는 게임별 `acogb-game-<게임 ID>` Worker와 Static Assets, SQLite Durable Objects입니다. [Workers 한도](https://developers.cloudflare.com/workers/platform/limits/)를 기준으로 파일 개수와 크기를 검사하고 Wrangler 사전 검사를 실행합니다. 첫 배포에 실패하면 새로 만든 Worker와 그 저장 상태를 지웁니다. 배포 도중 서버가 꺼졌다면 재시작 30초 뒤부터 기록된 버전으로 되돌리고, 그동안 대시보드에 **공개 버전 확인**으로 표시합니다. 실제 서비스 부하, 요청당 CPU, 저장소와 일일 요청량은 Cloudflare에서 따로 확인하세요.
 
 **게임 설정 → 에이전트·배포·비공개 백업**에서 개인 서버를 선택할 수 있습니다. [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/)을 만들고 같은 PC에서 `cloudflared` 커넥터를 실행합니다. 공개 호스트 이름에 `game.example.org`처럼 도메인만 입력하고 게임마다 다른 포트를 지정하세요. 예를 들어 4050이면 Tunnel의 서비스는 `http://127.0.0.1:4050`입니다. 데몬은 루프백 원본 서버만 엽니다. 공개 주소가 실제로 연결되는지 별도로 확인하세요. 호스팅 변경 시 이전 배포 자원은 운영자가 정리해야 합니다.
 

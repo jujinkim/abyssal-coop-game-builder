@@ -419,7 +419,7 @@ func (s *Store) Live(id string) (commit, url string, err error) {
 func (s *Store) Recovery(now time.Time) error {
 	// Count the full outstanding vote reservation after an unclean shutdown.
 	return s.tx(func(tx *sql.Tx) error {
-		for _, q := range []string{"DELETE FROM polls", "UPDATE messages SET job=0 WHERE job<>0", "UPDATE jobs SET state='queued',invalid=0,stage='' WHERE state='running'"} {
+		for _, q := range []string{"DELETE FROM polls", "UPDATE messages SET job=0 WHERE job<>0", "UPDATE jobs SET state='queued',invalid=0,stage=CASE stage WHEN 'deploy' THEN 'recover' ELSE '' END WHERE state='running'"} {
 			if _, err := tx.Exec(q); err != nil {
 				return err
 			}

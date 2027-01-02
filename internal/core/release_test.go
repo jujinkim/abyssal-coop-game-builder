@@ -41,13 +41,18 @@ func (a scriptedAgent) Run(_ context.Context, r Request, _ AgentHook) (Result, e
 type memorySource struct {
 	emptyCheckout
 	saved int
+	live  []string // every commit marked live
+	stuck error
 }
 
 func (s *memorySource) Save(context.Context, string, string, string, string) (string, error) {
 	s.saved++
 	return "v1", nil
 }
-func (*memorySource) SetLive(context.Context, string, string) error { return nil }
+func (s *memorySource) SetLive(_ context.Context, _, commit string) error {
+	s.live = append(s.live, commit)
+	return s.stuck
+}
 
 type scriptedHost struct {
 	check    func()
@@ -661,5 +666,99 @@ func TestRestoreAcceptsOnlyReleasedVersions(t *testing.T) {
 	check(t, restore(f.project.ID, "earlier"))
 	if j := f.claim(); j.Target != "earlier" || j.Project != f.project.ID {
 		t.Fatal("wrong job", j)
+	}
+}
+
+func TestCutOffReleaseHoldsTheNextJob(t *testing.T) {
+	kill := func(stage string) func(*fixture, Job) {
+		return func(f *fixture, j Job) {
+			check(f.t, f.Stage(j.ID, stage))
+			check(f.t, f.Close())
+			var err error
+			f.Store, err = OpenStore(f.dir)
+			check(f.t, err)
+			check(f.t, f.Recovery(f.now))
+		}
+	}
+	for name, tc := range map[string]struct {
+		stop func(*fixture, Job)
+		held bool
+	}{
+		"killed while deploying": {kill("deploy"), true},
+		"killed before":          {kill("save"), false},
+		"stopped while deploying": {func(f *fixture, j Job) {
+			ctx, stop := context.WithCancel(f.t.Context())
+			s := newStudio(f, scriptedHost{deploy: func(context.Context) { stop() }, healthy: context.Canceled})
+			if err := s.Run(ctx, j); err != context.Canceled || len(s.notices) != 0 {
+				f.t.Fatal("wrong stop", err, s.notices)
+			}
+		}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t)
+			f.add(0, "moon")
+			f.advance()
+			check(t, f.Finish(f.claim(), Result{}, "earlier", "https://game.invalid", nil, f.now))
+			f.add(0, "sun")
+			f.advance()
+			j := f.claim()
+			tc.stop(f, j)
+			games, err := f.CutOff()
+			check(t, err)
+			if tc.held != slices.Equal(games, []string{f.project.ID}) {
+				t.Fatal("wrong games", games)
+			}
+			if tc.held {
+				check(t, f.Apply(Owner, Action{Room: f.room.ID, Project: f.project.ID, Kind: "restore", Value: "earlier"}, f.now))
+				check(t, f.ResumeRunner())
+				check(t, f.Recovered("another game"))
+				if other, err := f.Claim(f.now); err != nil || other.ID != 0 {
+					t.Fatal("started before the public version was repaired", other, err)
+				}
+				check(t, f.Recovered(f.project.ID))
+			}
+			if again := f.claim(); again.ID != j.ID || len(f.ideas(again)) != 1 {
+				t.Fatal("lost the interrupted job", again)
+			}
+		})
+	}
+}
+
+func TestRecoverPutsTheRecordedVersionBack(t *testing.T) {
+	for name, tc := range map[string]struct {
+		live                      string
+		healthy, rollback, source error
+		rollbacks                 int
+		want                      error
+	}{
+		"already public":    {"earlier", nil, nil, nil, 0, nil},
+		"other version":     {"earlier", ErrDeploy, nil, nil, 1, nil},
+		"never released":    {"", nil, nil, nil, 1, nil},
+		"host unreachable":  {"earlier", ErrDeploy, ErrUnavailable, nil, 1, ErrRollback},
+		"repository locked": {"earlier", ErrDeploy, nil, ErrSource, 1, ErrSource},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t)
+			if tc.live != "" {
+				f.add(0, "moon")
+				f.advance()
+				check(t, f.Finish(f.claim(), Result{}, tc.live, "https://game.invalid", nil, f.now))
+			}
+			rollbacks := 0
+			s := newStudio(f, scriptedHost{healthy: tc.healthy, rollback: func(r Release) error {
+				rollbacks++
+				if r.Previous != tc.live || r.Project.ID != f.project.ID {
+					t.Error("wrong version", r)
+				}
+				return tc.rollback
+			}})
+			s.source.stuck = tc.source
+			if err := s.Recover(t.Context(), f.project.ID); err != tc.want {
+				t.Fatal("wrong result", err)
+			}
+			if rollbacks != tc.rollbacks || !slices.Equal(s.source.live, []string{tc.live}) {
+				t.Fatal("wrong recovery", rollbacks, s.source.live)
+			}
+		})
 	}
 }

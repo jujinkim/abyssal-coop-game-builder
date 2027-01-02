@@ -144,8 +144,31 @@ func restore(tx *sql.Tx, pid, commit string, now time.Time) error {
 
 // ResumeRunner releases interrupted jobs only after a successful host check.
 // The wait survives a restart and keeps later restores in project order.
-func (s *Store) ResumeRunner() error {
-	res, err := s.db.Exec("UPDATE jobs SET stage='' WHERE state='queued' AND stage='runner-wait'")
+func (s *Store) ResumeRunner() error { return s.resume("stage='runner-wait'") }
+
+// CutOff lists games whose release the server left unfinished when it stopped.
+// The public version may differ from the recorded one, so their jobs wait.
+func (s *Store) CutOff() ([]string, error) {
+	rows, err := s.db.Query("SELECT DISTINCT project FROM jobs WHERE state='queued' AND stage='recover'")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// Recovered lets a game's jobs start again after Engine.Recover.
+func (s *Store) Recovered(pid string) error { return s.resume("stage='recover' AND project=?", pid) }
+func (s *Store) resume(where string, args ...any) error {
+	res, err := s.db.Exec("UPDATE jobs SET stage='' WHERE state='queued' AND "+where, args...)
 	if err != nil {
 		return err
 	}
@@ -163,7 +186,7 @@ func (s *Store) Claim(now time.Time) (Job, error) {
 			err := tx.QueryRow(`SELECT j.id,project,target,cutoff FROM jobs j JOIN projects p ON j.project=p.id
 				WHERE j.state='queued' AND p.paused=0
 				AND NOT EXISTS(SELECT 1 FROM jobs b WHERE b.project=j.project AND
-					(b.state='running' OR (b.state='queued' AND b.stage='runner-wait')))
+					(b.state='running' OR (b.state='queued' AND b.stage IN ('runner-wait','recover'))))
 				ORDER BY j.id LIMIT 1`).Scan(&j.ID, &j.Project, &j.Target, &cutoff)
 			if errors.Is(err, sql.ErrNoRows) {
 				j = Job{}
@@ -338,7 +361,7 @@ func (s *Store) Finish(j Job, res Result, commit, url string, cause error, now t
 			if _, err := tx.Exec("UPDATE messages SET job=0 WHERE job=?", j.ID); err != nil {
 				return err
 			}
-			_, err := tx.Exec("UPDATE jobs SET state='queued',stage=?,started=0,invalid=0 WHERE id=?", stage, j.ID)
+			_, err := tx.Exec("UPDATE jobs SET state='queued',stage=CASE stage WHEN 'deploy' THEN 'recover' ELSE ? END,started=0,invalid=0 WHERE id=?", stage, j.ID)
 			return err
 		}
 		state, code := "success", ""

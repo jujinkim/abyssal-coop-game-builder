@@ -9,11 +9,14 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jujinkim/abyssal-coop-game-builder/internal/core"
+	"github.com/jujinkim/abyssal-coop-game-builder/internal/ship"
 )
 
 func discordRoom(t *testing.T, a *App) (core.Room, core.Link) {
@@ -347,4 +350,124 @@ esac
 	}
 	must(t, os.WriteFile(filepath.Join(bin, "finish"), nil, 0600))
 	wait("success", 3)
+}
+
+func TestCutOffReleaseIsRepairedAfterRestart(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX CLI fixture")
+	}
+	const deploy = "deploy --config wrangler.jsonc --no-bundle"
+	for name, tc := range map[string]struct {
+		released, replaced, outage bool
+		calls                      []string
+		min, max                   time.Duration
+	}{
+		"new version is public":  {released: true, replaced: true, calls: []string{deploy}, min: 30 * time.Second, max: 2 * time.Minute},
+		"new version never came": {released: true, min: 30 * time.Second, max: 40 * time.Second},
+		"first version":          {calls: []string{"delete --config wrangler.jsonc --force"}, min: 30 * time.Second, max: 40 * time.Second},
+		"lasting outage":         {released: true, replaced: true, outage: true, calls: slices.Repeat([]string{deploy}, 7), min: time.Hour, max: 75 * time.Minute},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bin := t.TempDir()
+			calls, public := filepath.Join(bin, "calls"), filepath.Join(bin, "public")
+			script := "#!/bin/sh\n[ \"$1\" = whoami ] && exit 1\necho \"$@\" >> '" + calls + "'\n"
+			if tc.outage {
+				script += "exit 1\n"
+			} else {
+				script += "[ \"$1\" = deploy ] || exit 0\ncp index.mjs '" + public + "'\n" +
+					`sed -n 's/.*"name":"\(acogb-game-[^"]*\)".*/https:\/\/\1.fixture.workers.dev/p' wrangler.jsonc` + "\n"
+			}
+			must(t, os.WriteFile(filepath.Join(bin, "wrangler"), []byte(script), 0700))
+			must(t, os.WriteFile(filepath.Join(bin, "docker"), []byte("#!/bin/sh\nexit 1\n"), 0700))
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			old := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = old })
+			synctest.Test(t, func(t *testing.T) {
+				a := setup(t)
+				c := a.Config()
+				c.Enabled, c.Account = true, strings.Repeat("0a", 16)
+				must(t, a.persist(c))
+				r, link := discordRoom(t, a)
+				p := core.NewProject(r.ID, "Reef")
+				now := time.Now()
+				must(t, a.Store.SaveProject(p, now))
+				must(t, a.Store.Consent(r, link, "53212", true, now))
+				claim := func() core.Job {
+					t.Helper()
+					j, err := a.Store.Claim(now)
+					must(t, err)
+					return j
+				}
+				next := func() core.Job {
+					t.Helper()
+					now = now.Add(time.Second)
+					_, err := a.Store.Collect(t.Context(), core.Incoming{Link: link, ID: core.ID(), Author: "53212", At: now, Text: "Blue reef"}, now)
+					must(t, err)
+					now = now.Add(3 * time.Hour)
+					_, err = a.Store.Advance(now)
+					must(t, err)
+					return claim()
+				}
+				j := next()
+				git := a.Git(c)
+				work, err := git.Checkout(t.Context(), p.ID, "")
+				must(t, err)
+				must(t, os.Mkdir(filepath.Join(work, "public"), 0700))
+				must(t, os.WriteFile(filepath.Join(work, "public", "index.html"), []byte("<p>reef</p>"), 0600))
+				must(t, os.WriteFile(filepath.Join(work, "test.mjs"), []byte("1"), 0600))
+				earlier, err := git.Save(t.Context(), p.ID, work, "", "First")
+				must(t, err)
+				if tc.released {
+					must(t, a.Store.Finish(j, core.Result{}, earlier, "https://"+ship.WorkerName(p.ID)+".fixture.workers.dev", nil, now))
+					j = next()
+				}
+				shown := earlier
+				if tc.replaced {
+					shown = strings.Repeat("f", 40)
+				}
+				must(t, os.WriteFile(public, []byte(shown), 0600))
+				http.DefaultTransport = fakeCloud(func(r *http.Request) (*http.Response, error) {
+					data, err := os.ReadFile(public)
+					body := "another version"
+					if err == nil && strings.Contains(string(data), earlier) {
+						body = earlier
+					}
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, err
+				})
+				// The server dies while Wrangler publishes the next version.
+				must(t, a.Store.Stage(j.ID, "deploy"))
+				ctx, stop := context.WithCancel(t.Context())
+				done := make(chan error, 1)
+				start := time.Now()
+				go func() { done <- a.Run(ctx) }()
+				time.Sleep(20 * time.Second)
+				if early := claim(); early.ID != 0 {
+					t.Error("job started before the repair")
+				}
+				for {
+					games, err := a.Store.CutOff()
+					must(t, err)
+					if len(games) == 0 || time.Since(start) > 2*time.Hour {
+						break
+					}
+					time.Sleep(time.Second)
+				}
+				if took := time.Since(start); took < tc.min || took > tc.max {
+					t.Error("wrong wait", took)
+				}
+				stop()
+				must(t, <-done)
+				if again := claim(); again.ID != j.ID {
+					t.Error("job still waits", again)
+				}
+				data, err := os.ReadFile(calls)
+				if err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				if got := strings.Join(tc.calls, "\n"); strings.TrimSpace(string(data)) != got {
+					t.Errorf("wrangler ran %q, want %q", data, got)
+				}
+			})
+		})
+	}
 }

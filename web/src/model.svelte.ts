@@ -253,6 +253,7 @@ export function label(code?: string) {
     expired: ['시간 만료', 'Expired'],
     source: ['Git 저장 실패', 'Git failed'],
     sandbox: ['Docker 실행 환경을 확인하세요', 'Check Docker and runner image'],
+    recover: ['공개 버전 확인', 'Checking the live version'],
     'runner-wait': ['Docker 복구 대기', 'Waiting for Docker'],
     'runner-prepare': [
       '이미지 준비에 실패했습니다. Docker 연결, 인터넷 연결과 디스크 여유 공간을 확인하세요.',

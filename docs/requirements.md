@@ -48,6 +48,8 @@ flowchart LR
 | `checks` | Docker, AI, 배포, 채팅 검사 | 1분 |
 | `syncLoop` | 원격 대시보드 동기화 | 30초 또는 변경 즉시 |
 
+시작할 때 배포 도중 끊긴 게임이 있으면 `recoverReleases`가 공개 버전을 되돌리고 끝납니다.
+
 ## 상태 흐름
 
 ### 첫 방
@@ -131,6 +133,7 @@ stateDiagram-v2
 | 게임 중지 | `queued`, 재개할 때까지 대기 | 유지 | 없음 |
 | Docker 장애 | `queued`, 단계 `runner-wait` | 유지 | Docker 안내만 |
 | 서버 종료 | `queued` | 유지 | 없음 |
+| 배포 도중 서버 종료 | `queued`, 단계 `recover`. 공개 버전을 되돌린 뒤 시작 | 유지 | 없음 |
 | 규칙 변경 | 계속 진행, 배포 전 다시 검토 | 유지 | 없음 |
 
 다시 대기한 작업에 남은 입력이 없으면 다음 `Claim`에서 작업을 지웁니다. 철회나 설정 해제는 Seal 전까지만 진행 중인 작업을 멈춥니다.
@@ -229,6 +232,7 @@ sequenceDiagram
 | D4 | 게임이 배포 설정, 심볼릭 링크, 비밀값을 넣을 수 없습니다. | `Inspect`, `Workers.stage` | `TestIsolatedGitAndExport`, `TestWorkerPackage` |
 | D5 | 첫 배포에 실패하면 그 게임의 Worker를 지웁니다. 배포에 성공한 적이 있는 게임의 Worker는 지우지 않습니다. | `Workers.Rollback` | `TestFailedFirstReleaseRemovesItsWorker`, `TestReleasedWorkerIsNeverRemoved`, `TestWranglerRemovesOnlyTheGameWorker`‡ |
 | D6 | 새 주소가 열릴 시간을 주려고 첫 배포의 상태 검사는 약 2분까지 기다립니다. | `Workers.Healthy` | `TestNewAddressGetsTimeToAnswer` |
+| D7 | 배포 도중 서버가 꺼졌다면 재시작 후 기록된 버전을 다시 공개하고, 첫 버전이면 지웁니다. 그동안 그 게임의 작업은 시작하지 않습니다. | `Store.Recovery`, `Engine.Recover`, `App.recoverReleases` | `TestCutOffReleaseHoldsTheNextJob`, `TestRecoverPutsTheRecordedVersionBack`, `TestCutOffReleaseIsRepairedAfterRestart` |
 
 ### 권한
 
@@ -261,7 +265,8 @@ sequenceDiagram
 
 ## 알려진 한계
 
-- Workers 배포 도중 서버가 강제로 꺼지면 새 버전이 공개된 채 이전 버전으로 기록되거나, 첫 버전이면 기록 없이 남을 수 있습니다. 재시작 후 같은 작업을 다시 실행해 배포에 성공하면 맞춰집니다. 개인 서버는 시작할 때 기록된 버전을 다시 띄웁니다.
+- 배포 도중 꺼진 게임을 재시작 후 약 1시간 동안 되돌리지 못하면 기다리던 작업을 시작합니다. 그 작업이 배포 전에 끝나면 공개된 버전이 기록과 다를 수 있습니다.
+- 서버가 켜진 상태에서 되돌리기에 실패하면 `rollback` 오류로 알리고 다시 시도하지 않습니다.
 
 <a id="english"></a>
 
@@ -274,9 +279,9 @@ This page lists the behavior that code changes must preserve, with the code and 
 - **Input.** Only messages written after opting in are collected. They are filtered and encrypted before storage. Withdrawal and unlinking delete unprocessed input at once. A finished job deletes its input whether it succeeded or failed.
 - **Jobs.** Each game runs one job at a time. Collection windows that pass meanwhile become one follow-up job. A withdrawal, unlinked chat, disabled collection setting or paused game stops the model call and the vote, discards the result and queues the remaining input. Docker faults and shutdowns also queue the job again. A rule edit lets the job continue but requires a new review. The time limit ends the model call and fails the job.
 - **Votes.** All questions in a job share 180 seconds. The last vote per account counts. The recommendation wins ties it is part of, silence and failed delivery to every chat.
-- **Releases.** `Store.Seal` is the point of no return. Changes before it stop the job or force another review. Changes after it are stored immediately and apply to the next version. A version is recorded as live only after its health check. Otherwise the previous version is restored. A failed first release on Workers is deleted, because there is nothing to restore. Restoring an earlier version by hand accepts only released versions and repeats the tests and review with current rules.
+- **Releases.** `Store.Seal` is the point of no return. Changes before it stop the job or force another review. Changes after it are stored immediately and apply to the next version. A version is recorded as live only after its health check. Otherwise the previous version is restored. A failed first release on Workers is deleted, because there is nothing to restore. If the host stops during a release, the next start puts the recorded version back before that game's jobs continue. Restoring an earlier version by hand accepts only released versions and repeats the tests and review with current rules.
 - **Access.** Remote requests cannot change models, hosting or credentials. Redelivered requests apply once.
 
 Tests marked † need `ACOGB_CONTAINER_TEST=1`. Tests marked ‡ need `ACOGB_WORKER_TEST=1`.
 
-**Known limits.** If the host is killed during a Workers deployment, the new version can stay public while the previous one, or none, is on record, until the repeated job deploys successfully. A private server starts the recorded version again.
+**Known limits.** If a release cut off by a stopped host cannot be repaired within about an hour, the waiting job starts anyway. If that job ends before deploying, the public version can differ from the recorded one. A rollback that fails while the host is running is reported as `rollback` and not retried.

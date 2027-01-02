@@ -123,6 +123,50 @@ func (a *App) resumeTunnels(ctx context.Context, t *ship.Tunnel) {
 		}
 	}
 }
+
+// recoverReleases repairs games whose release was cut off when the server last
+// stopped. Their jobs wait, so a repair and a new release never overlap. After
+// about an hour of failures the next job may start and replace the version.
+func (a *App) recoverReleases(ctx context.Context, t *ship.Tunnel) {
+	// A Wrangler that outlived a killed server may still be uploading.
+	wait := 30 * time.Second
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		games, err := a.Store.CutOff()
+		if err == nil && len(games) == 0 {
+			return
+		}
+		c := a.Config()
+		if err != nil || !c.Enabled {
+			continue
+		}
+		const longest = 32 * time.Minute
+		left := 0
+		for _, id := range games {
+			p, err := a.Store.Project(id)
+			if err == nil {
+				err = a.engine(c, t, p).Recover(ctx, id)
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				log.Printf("release recovery failed (%s)", core.Code(err))
+			}
+			if err != nil && wait < longest || a.Store.Recovered(id) != nil {
+				left++
+			}
+		}
+		if left == 0 {
+			return
+		}
+		wait = min(2*wait, longest)
+	}
+}
 func (a *App) work(ctx context.Context, t *ship.Tunnel) {
 	var jobs sync.WaitGroup
 	defer jobs.Wait()
@@ -239,7 +283,7 @@ func (a *App) Run(ctx context.Context) error {
 		a.resumeTunnels(ctx, t)
 	}
 	var wg sync.WaitGroup
-	for _, fn := range []func(context.Context){a.listen, a.syncLoop, a.checks, a.report, func(ctx context.Context) { a.work(ctx, t) }} {
+	for _, fn := range []func(context.Context){a.listen, a.syncLoop, a.checks, a.report, func(ctx context.Context) { a.work(ctx, t) }, func(ctx context.Context) { a.recoverReleases(ctx, t) }} {
 		wg.Go(func() { fn(ctx) })
 	}
 	wg.Wait()
