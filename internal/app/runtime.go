@@ -225,7 +225,7 @@ func (a *App) Run(ctx context.Context) error {
 		return err
 	}
 	for _, entry := range entries {
-		for _, prefix := range []string{"incoming-", "game-", "cloud-", "login-", "whoami-", "runner-", "index-", "worker-"} {
+		for _, prefix := range []string{"incoming-", "game-", "cloud-", "login-", "whoami-", "runner-", "index-", "worker-", "remove-"} {
 			if strings.HasPrefix(entry.Name(), prefix) {
 				if err = os.RemoveAll(filepath.Join(a.Scratch, entry.Name())); err != nil {
 					return err
